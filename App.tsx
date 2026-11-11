@@ -1204,8 +1204,8 @@ const App: React.FC = () => {
     }
   };
 
-  const forceSync = useCallback(async () => {
-    if (!user.isLoggedIn || !user.selectedOutlet || isQuotaExceeded()) return;
+  const forceSync = useCallback(async (): Promise<boolean> => {
+    if (!user.isLoggedIn || !user.selectedOutlet || isQuotaExceeded()) return false;
     
     setSyncStatus('syncing');
     
@@ -1220,7 +1220,8 @@ const App: React.FC = () => {
       dailyGSI: (globalData as any).dailyGSI || {},
       guestComplaints: globalData.guestComplaints,
       affiliateHistory: globalData.affiliateHistory,
-      manpowerData: globalData.manpowerData || {}
+      manpowerData: globalData.manpowerData || {},
+      customSuppliers: (globalData as any).customSuppliers || []
     };
 
     const oldGlobalData: any = {};
@@ -1245,13 +1246,38 @@ const App: React.FC = () => {
         }
       }
     });
+
+    // Consolidate current month's extra features (logistics, void bills, complimentary, etc.)
+    const curMonthData = outletMonthlyData[filters.month] || {};
+    const extraOutletGlobals: Record<string, any> = {};
+    const featureKeys = [
+      'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance',
+      'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints', 'affiliateHistory',
+      'manpowerData', 'logisticItems', 'logisticBeginningStocks', 'dailyLogisticRecords',
+      'peminjamanRecords', 'logisticPeriodPrices', 'monthlyCogsData', 'customSuppliers',
+      'promoSettings', 'bankingPromos', 'dailyStrategy', 'dailyVoidBills',
+      'dailyComplimentaryLedger', 'dailyCityLedger', 'dailyGasLedger',
+      'dailyChemicalLedger', 'dailyCommodityLedger', 'dailyMainStoreLedger',
+      'dailyMainKitchenLedger', 'dailyCashLedger', 'dailySukandaLedger',
+      'dailyTgifLedger', 'dailySaungKubilLedger', 'dailyEverestLedger',
+      'dailyIkigaiLedger', 'dailyPanfilaLedger', 'dailyKebunkuLedger',
+      'dailyTargets', 'dailySales', 'dailyRecording', 'googleReview',
+      'dailyGoogleReview', 'dailyQA', 'energyCost'
+    ];
+    featureKeys.forEach(k => {
+      if (curMonthData[k] !== undefined) {
+        extraOutletGlobals[k] = curMonthData[k];
+      } else if ((globalData as any)[k] !== undefined) {
+        extraOutletGlobals[k] = (globalData as any)[k];
+      }
+    });
     
     const [gSuccess, oSuccess] = await Promise.all([
       saveGlobalData(user.email, globalToSync, oldGlobalData),
-      saveOutletData(user.email, user.selectedOutlet!, outletMonthlyData, oldOutletData, undefined, true)
+      saveOutletData(user.email, user.selectedOutlet!, outletMonthlyData, oldOutletData, extraOutletGlobals, true)
     ]);
     
-    if (gSuccess && oSuccess) {
+    if (gSuccess || oSuccess) {
       // Refresh all hashes on manual force sync
       globalFields.forEach(field => {
         lastSyncedGlobal.current[field] = JSON.stringify((globalData as any)[field]);
@@ -1262,24 +1288,31 @@ const App: React.FC = () => {
       persistSyncedHashes();
 
       setSyncStatus('online');
-      showToast("Data berhasil disinkronkan secara manual.", "success");
+      showToast("Data berhasil disinkronkan ke database server.", "success");
+      return true;
     } else {
       setSyncStatus('error');
       showToast("Gagal melakukan sinkronisasi manual. Periksa koneksi internet Anda.", "error");
+      return false;
     }
-  }, [globalData, outletMonthlyData, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes]);
+  }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes]);
 
   // Real-time spreadsheet-like submit and sync trigger from any outlet feature
   useEffect(() => {
     const handleSubmitSyncFeature = async (e: any) => {
       const featureName = e?.detail?.featureName || 'Fitur';
       isPrioritySync.current = true;
+      let ok = false;
       if (flushPendingSyncRef.current) {
-        await flushPendingSyncRef.current();
+        ok = await flushPendingSyncRef.current();
       } else {
-        await forceSync();
+        ok = await forceSync();
       }
-      showToast(`Data ${featureName} berhasil disubmit & disinkronkan ke seluruh pengguna!`, 'success');
+      if (ok) {
+        showToast(`Data ${featureName} berhasil disubmit & disinkronkan ke server!`, 'success');
+      } else {
+        showToast(`Data ${featureName} tersimpan di lokal. Sinkronisasi server sedang berjalan.`, 'info');
+      }
     };
     window.addEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
     return () => window.removeEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
@@ -2065,7 +2098,7 @@ const App: React.FC = () => {
     setIsAllOutletsLoading(true);
     fetchAllOutletsData().then(initialData => {
       if (initialData && Object.keys(initialData).length > 0) {
-        setAllOutletsData(prev => ({ ...initialData, ...prev }));
+        setAllOutletsData(prev => ({ ...prev, ...initialData }));
         setIsAllOutletsLoading(false);
         setSyncStatus('online');
       }
@@ -2078,6 +2111,39 @@ const App: React.FC = () => {
     });
     return unsubscribe;
   }, [isAuthReady, user.isLoggedIn, isPublicView]);
+
+  // Automatically fetch fresh data from all outlets when Regional page is opened
+  useEffect(() => {
+    if (activeModule === ModuleType.REGIONAL_REPORT) {
+      setIsAllOutletsLoading(true);
+      fetchAllOutletsData().then(fresh => {
+        if (fresh && Object.keys(fresh).length > 0) {
+          setAllOutletsData(prev => ({ ...prev, ...fresh }));
+        }
+      }).catch(console.error).finally(() => {
+        setIsAllOutletsLoading(false);
+      });
+    }
+  }, [activeModule]);
+
+  const handleRefreshRegional = useCallback(async () => {
+    setIsAllOutletsLoading(true);
+    try {
+      if (flushPendingSyncRef.current) {
+        await flushPendingSyncRef.current().catch(() => {});
+      }
+      const fresh = await fetchAllOutletsData();
+      if (fresh && Object.keys(fresh).length > 0) {
+        setAllOutletsData(prev => ({ ...prev, ...fresh }));
+        showToast("Data seluruh outlet berhasil disinkronkan dari server!", "success");
+      }
+    } catch (err) {
+      console.error("Refresh regional error:", err);
+      showToast("Gagal menyegarkan data seluruh outlet.", "error");
+    } finally {
+      setIsAllOutletsLoading(false);
+    }
+  }, [showToast]);
 
   if (!isAuthReady) {
     return (
@@ -2360,13 +2426,7 @@ const App: React.FC = () => {
               setFilters(prev => ({ ...prev, month: validMonth.toString(), year: validYear.toString() }));
             }}
             initialTab={activeRMTab}
-            moduleType={activeModule}
-            onRefresh={() => {
-              if (flushPendingSyncRef.current) {
-                flushPendingSyncRef.current().catch(console.error);
-              }
-              setSyncTrigger(prev => prev + 1);
-            }}
+            onRefresh={handleRefreshRegional}
             showToast={showToast}
             onUpdate={updateCurrentData}
             selectedOutlet=""

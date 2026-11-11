@@ -5,7 +5,7 @@ import {
   query, 
   orderBy, 
   limit, 
-  onSnapshot, 
+  getDoc,
   addDoc, 
   setDoc, 
   doc, 
@@ -58,9 +58,9 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
   const [maxOnlineUsers, setMaxOnlineUsers] = useState<number>(() => {
     try {
       const saved = localStorage.getItem('MAX_ONLINE_USERS');
-      return saved ? parseInt(saved, 10) : 10;
+      return saved ? parseInt(saved, 10) : 50;
     } catch {
-      return 10;
+      return 50;
     }
   });
 
@@ -248,11 +248,11 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
     };
     fetchServerConfig();
 
-    if (!auth.currentUser || isQuotaExceeded()) return;
+    if (isQuotaExceeded()) return;
 
     try {
       const configRef = doc(db, 'system_data', 'system_config');
-      const unsubscribe = onSnapshot(configRef, (snapshot) => {
+      getDoc(configRef).then((snapshot) => {
         if (snapshot.exists()) {
           const data = snapshot.data();
           if (data.maxDailyInputs !== undefined) {
@@ -268,11 +268,9 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
             localStorage.setItem('MAX_ONLINE_USERS', data.maxOnlineUsers.toString());
           }
         }
-      }, () => {});
-
-      return unsubscribe;
+      }).catch(() => {});
     } catch (e) {}
-  }, [auth.currentUser]);
+  }, []);
 
   // Heartbeat/Presence Logic (Server API primary, completely eliminates 10,000+ daily Firestore writes!)
   useEffect(() => {
@@ -357,44 +355,45 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
     return () => clearInterval(interval);
   }, [user.email, auth.currentUser?.uid, onlineTimeLimit]);
 
-  // Listen to Chat Messages
+  // Fetch Chat Messages only when chat is open (zero background token waste when closed)
   useEffect(() => {
-    if (!user.email || !auth.currentUser) return;
+    if (!isChatOpen || !user.email) return;
 
-    // Use serverTime for more reliable multi-user sync across different timezones
-    const q = query(
-      collection(db, 'chat_messages'),
-      orderBy('serverTime', 'desc'),
-      limit(50)
-    );
-
-    const unsubscribe = onSnapshot(q, (snapshot) => {
-      const msgs: ChatMessage[] = [];
-      snapshot.forEach((doc) => {
-        const data = doc.data();
-        msgs.push({ 
-          id: doc.id, 
-          ...data,
-          // Fallback for timestamp if serverTime is still null (local guess)
-          timestamp: data.serverTime ? data.serverTime.toDate().toISOString() : (data.timestamp || new Date().toISOString())
-        } as ChatMessage);
-      });
-      // Filter out duplicates just in case (optional but safe)
-      setMessages(msgs.reverse());
-      
-      if (!isChatOpen && !snapshot.metadata.hasPendingWrites) {
-        const addedCount = snapshot.docChanges().filter(c => c.type === 'added').length;
-        if (addedCount > 0) {
-          setUnreadCount(prev => prev + addedCount);
+    let isSubscribed = true;
+    const fetchChatMessages = async () => {
+      if (!isSubscribed) return;
+      try {
+        const q = query(
+          collection(db, 'chat_messages'),
+          orderBy('serverTime', 'desc'),
+          limit(30)
+        );
+        const snapshot = await getDocs(q);
+        const msgs: ChatMessage[] = [];
+        snapshot.forEach((doc) => {
+          const data = doc.data();
+          msgs.push({ 
+            id: doc.id, 
+            ...data,
+            timestamp: data.serverTime?.toDate ? data.serverTime.toDate().toISOString() : (data.timestamp || new Date().toISOString())
+          } as ChatMessage);
+        });
+        if (isSubscribed) {
+          setMessages(msgs.reverse());
         }
+      } catch (err) {
+        // Ignore background chat fetch error
       }
-    }, (error) => {
-      console.error('[Chat] Listener failed:', error);
-      handleFirestoreError(error, OperationType.LISTEN, 'chat_messages');
-    });
+    };
 
-    return unsubscribe;
-  }, [isChatOpen, user.email, auth.currentUser]);
+    fetchChatMessages();
+    const interval = setInterval(fetchChatMessages, 8000); // Poll every 8s while chat modal is actively open
+
+    return () => {
+      isSubscribed = false;
+      clearInterval(interval);
+    };
+  }, [isChatOpen, user.email]);
 
   useEffect(() => {
     if (isChatOpen) {

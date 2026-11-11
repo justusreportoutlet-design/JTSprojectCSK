@@ -131,7 +131,7 @@ function readSystemConfig(): any {
     outlets: DEFAULT_SYNC_OUTLETS,
     maxDailyInputs: 2500,
     onlineTimeLimit: 1440,
-    maxOnlineUsers: 10,
+    maxOnlineUsers: 50,
     updatedAt: new Date().toISOString()
   };
 }

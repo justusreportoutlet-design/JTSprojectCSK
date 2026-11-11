@@ -5,6 +5,8 @@ import { AppState, LogisticItem, DailyLogisticRecord, PeminjamanRecord } from '.
 import { getOrderScheduleForOutlet } from '../constants';
 import FeatureSubmitSyncButton from './FeatureSubmitSyncButton';
 import LogisticsExcelUploadModal from './LogisticsExcelUploadModal';
+import { saveOutletData } from '../services/cloudService';
+import { safeStorage } from '../lib/safeStorage';
 
 // Helper functions for Cut-off (Tanggal 1 - Akhir Bulan)
 export interface PeriodInfo {
@@ -154,26 +156,17 @@ export const LogisticsModule: React.FC<LogisticsModuleProps> = ({
       // 1. Update parent App state with priority
       onUpdate(payload, true);
 
-      // 2. Direct high-availability HTTP sync to server API
-      if (selectedOutlet) {
-        try {
-          await fetch(`/api/sync/outlet/${encodeURIComponent(selectedOutlet)}?_t=${Date.now()}`, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'Cache-Control': 'no-cache, no-store, must-revalidate',
-              'Pragma': 'no-cache'
-            },
-            body: JSON.stringify({
-              data: { [filterMonth || String(new Date().getMonth())]: payload },
-              email: 'logistics-submit',
-              extraGlobal: payload
-            })
-          });
-        } catch (apiErr) {
-          console.warn('[Logistics] Server direct sync fallback:', apiErr);
-        }
-      }
+      // 2. Direct high-priority save to Firestore and Server API
+      const userEmail = safeStorage.getItem('MANUAL_USER_EMAIL') || safeStorage.getItem('BARN_USER_SESSION') || 'outlet-logistics@system';
+      const mKey = filterMonth || String(new Date().getMonth());
+      const savedOk = await saveOutletData(
+        userEmail,
+        selectedOutlet || 'UNKNOWN',
+        { [mKey]: payload },
+        undefined,
+        payload,
+        true // isPriority: true executes immediately
+      );
 
       // 3. Broadcast immediate priority sync event across app
       window.dispatchEvent(
@@ -183,10 +176,14 @@ export const LogisticsModule: React.FC<LogisticsModuleProps> = ({
       );
 
       setLastSavedTime(new Date());
-      showToast(`Data Rekapan Logistik ${selectedOutlet ? `(${selectedOutlet}) ` : ''}berhasil di-submit & disinkronkan ke seluruh sistem!`, 'success');
+      if (savedOk) {
+        showToast(`Data Rekapan Logistik ${selectedOutlet ? `(${selectedOutlet}) ` : ''}berhasil disubmit & disinkronkan ke server!`, 'success');
+      } else {
+        showToast(`Data logistik tersimpan di memori lokal. Sinkronisasi server sedang berjalan.`, 'info');
+      }
     } catch (err) {
       console.error('[Logistics] Submit error:', err);
-      showToast('Gagal menyimpan data logistik. Silakan coba lagi.', 'error');
+      showToast('Gagal menyimpan data logistik. Silakan periksa koneksi internet.', 'error');
     } finally {
       setIsSubmitting(false);
     }
