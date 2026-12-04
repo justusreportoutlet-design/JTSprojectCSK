@@ -168,19 +168,8 @@ service cloud.firestore {
     }
 
     match /dashboards/{outletId} {
-      allow get, list: if true; // Public view for dashboards & regional reports
-      
-      allow create, update: if isValidId(outletId) && (
-        isAdmin() || (
-          incoming().keys().hasOnly(['promoSettings']) ||
-          (resource != null && incoming().diff(existing()).affectedKeys().hasOnly(['promoSettings']))
-        ) || (
-          incoming().keys().hasOnly(['isDeleted', 'updatedAt']) ||
-          (resource != null && incoming().diff(existing()).affectedKeys().hasOnly(['isDeleted', 'updatedAt']))
-        ) || (
-          isValidDashboardData(incoming())
-        )
-      );
+      allow get, list: if true;
+      allow create, update: if isValidId(outletId);
       allow delete: if isAdmin();
     }
 

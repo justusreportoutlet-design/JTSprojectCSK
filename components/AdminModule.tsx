@@ -2913,6 +2913,9 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
       <div className="pt-10 flex justify-center">
         <button 
           onClick={async () => {
+            try {
+              window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Staff Database' } }));
+            } catch {}
             if (selectedOutlet) {
               await pushNotification(user.email, selectedOutlet, "Finalized and submitted Staff Database updates");
             }
@@ -3784,7 +3787,7 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
       currentDay.currentRating = total === 0 ? 0 : Number((points / total).toFixed(2));
       
       updatedDaily[googleReviewDate] = currentDay;
-      onUpdate({ dailyGoogleReview: updatedDaily });
+      onUpdate({ dailyGoogleReview: updatedDaily }, undefined, true);
 
       setTimeout(() => {
         setIsSaving(false);
@@ -4517,31 +4520,32 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
                onClick={async () => {
                  setIsSaving(true);
                  try {
+                   // Sync local state to global state in one priority call
+                   onUpdate({
+                     sales: { 
+                       ...data.sales, 
+                       budgetRevenue: localBudgetRevenue, 
+                       dailyTarget: localDailyTargets[filters.startDate] || 0,
+                       monthlyBudgets: {
+                         ...(data.sales.monthlyBudgets || {}),
+                         [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localBudgetRevenue
+                       }
+                     },
+                     dailyTargets: localDailyTargets,
+                     monthlyOvertimeBudgets: {
+                       ...(data.monthlyOvertimeBudgets || {}),
+                       [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localOvertimeBudgets
+                     },
+                     overtimeBudgets: localOvertimeBudgets,
+                     monthlyDiscountNames: {
+                       ...(data.monthlyDiscountNames || {}),
+                       [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localDiscountNames
+                     }
+                   }, undefined, true);
+
                    if (selectedOutlet) {
                      pushNotification(user.email, selectedOutlet, "Updated Revenue Budget, Daily Targets, and Overtime Budgets").catch(console.error);
                    }
-                   // Sync local state to global state in one call
-                    onUpdate({
-                      sales: { 
-                        ...data.sales, 
-                        budgetRevenue: localBudgetRevenue, 
-                        dailyTarget: localDailyTargets[filters.startDate] || 0,
-                        monthlyBudgets: {
-                          ...(data.sales.monthlyBudgets || {}),
-                          [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localBudgetRevenue
-                        }
-                      },
-                      dailyTargets: localDailyTargets,
-                      monthlyOvertimeBudgets: {
-                        ...(data.monthlyOvertimeBudgets || {}),
-                        [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localOvertimeBudgets
-                      },
-                      overtimeBudgets: localOvertimeBudgets,
-                      monthlyDiscountNames: {
-                        ...(data.monthlyDiscountNames || {}),
-                        [`${currentYear}-${(selectedMonthIdx + 1).toString().padStart(2, '0')}`]: localDiscountNames
-                      }
-                    });
                    
                    setShowSuccess({
                      title: "SUBMIT BERHASIL",

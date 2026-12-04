@@ -13,7 +13,8 @@ import {
   orderBy,
   limit,
   serverTimestamp,
-  deleteField
+  deleteField,
+  deleteDoc
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import { safeStorage } from "../lib/safeStorage";
@@ -89,22 +90,71 @@ function cleanData(obj: any): any {
   return obj;
 }
 
-export function mergeDeep(local: any, cloud: any): any {
-  if (local === undefined) return cloud;
-  if (cloud === undefined) return local;
-  if (local === null || cloud === null) return cloud !== undefined ? cloud : local;
-  if (typeof local !== 'object' || typeof cloud !== 'object') return cloud !== undefined ? cloud : local;
-  // If local is an array, local array takes precedence over cloud array so local deletions are respected
-  if (Array.isArray(local) || Array.isArray(cloud)) {
-    return Array.isArray(local) ? local : cloud;
+export function toTimestampMs(val: any): number {
+  if (val === null || val === undefined) return 0;
+  if (typeof val === 'number') return Number.isFinite(val) ? val : 0;
+  if (typeof val === 'string') {
+    const parsed = Date.parse(val);
+    return Number.isNaN(parsed) ? 0 : parsed;
   }
-  
-  const merged: any = { ...local };
-  Object.keys(cloud).forEach(key => {
-    if (local[key] !== undefined) {
-      merged[key] = mergeDeep(local[key], cloud[key]);
+  if (val instanceof Date) return Number.isNaN(val.getTime()) ? 0 : val.getTime();
+  if (typeof val === 'object') {
+    if (typeof val.toMillis === 'function') {
+      try {
+        return val.toMillis();
+      } catch {
+        // ignore
+      }
+    }
+    if (typeof val.toDate === 'function') {
+      try {
+        return val.toDate().getTime();
+      } catch {
+        // ignore
+      }
+    }
+    const secs = typeof val.seconds === 'number' ? val.seconds : val._seconds;
+    const nanos = typeof val.nanoseconds === 'number' ? val.nanoseconds : (val._nanoseconds || 0);
+    if (typeof secs === 'number') {
+      return secs * 1000 + Math.floor(nanos / 1e6);
+    }
+  }
+  return 0;
+}
+
+function toIsoStringSafe(val: any): string | null {
+  const ms = toTimestampMs(val);
+  if (ms <= 0) return null;
+  try {
+    return new Date(ms).toISOString();
+  } catch {
+    return null;
+  }
+}
+
+export function mergeDeep(older: any, newer: any): any {
+  if (older === undefined) return newer;
+  if (newer === undefined) return older;
+  if (older === null || newer === null) return newer !== undefined && newer !== null ? newer : older;
+  if (typeof older !== 'object' || typeof newer !== 'object') return newer !== undefined ? newer : older;
+
+  // Newer array takes precedence over older array; if newer array is empty but older isn't, trust newer only when explicitly non-empty or handle via timestamped merge
+  if (Array.isArray(older) || Array.isArray(newer)) {
+    if (Array.isArray(newer)) {
+      if (newer.length > 0 || !Array.isArray(older) || older.length === 0) {
+        return newer;
+      }
+      return older;
+    }
+    return older;
+  }
+
+  const merged: any = { ...older };
+  Object.keys(newer).forEach(key => {
+    if (older[key] !== undefined) {
+      merged[key] = mergeDeep(older[key], newer[key]);
     } else {
-      merged[key] = cloud[key];
+      merged[key] = newer[key];
     }
   });
   return merged;
@@ -136,6 +186,20 @@ function checkQuota(): boolean {
   return true;
 }
 
+async function pruneOldNotifications(maxKeep: number = 50): Promise<void> {
+  try {
+    const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
+    const q = query(notifRef, orderBy("timestamp", "desc"));
+    const snap = await getDocs(q);
+    if (snap.docs.length > maxKeep) {
+      const staleDocs = snap.docs.slice(maxKeep);
+      await Promise.all(staleDocs.map((d) => deleteDoc(d.ref).catch(() => {})));
+    }
+  } catch {
+    // Ignore prune errors if offline or non-admin delete permission is restricted
+  }
+}
+
 export async function pushNotification(user: string, outlet: Outlet, message: string): Promise<boolean> {
   if (!checkQuota()) return false;
   try {
@@ -146,6 +210,7 @@ export async function pushNotification(user: string, outlet: Outlet, message: st
       message,
       timestamp: serverTimestamp()
     });
+    await pruneOldNotifications(50);
     return true;
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, NOTIFICATIONS_COLLECTION);
@@ -201,7 +266,7 @@ export function handleFirestoreError(error: unknown, operationType: OperationTyp
 // CRITICAL: Test connection on boot without hanging or triggering 10s backend timeouts
 export async function testConnection() {
   try {
-    const testPromise = getDoc(doc(db, 'test', 'connection'));
+    const testPromise = getDocFromServer(doc(db, 'test', 'connection'));
     const timeoutPromise = new Promise((_, reject) => 
       setTimeout(() => reject(new Error('Connection test timeout')), 4000)
     );
@@ -255,21 +320,27 @@ export function startNotificationListener(onUpdate: (notifications: Notification
   if (!checkQuota()) return () => {};
   
   let isSubscribed = true;
-  const fetchNotifs = async () => {
+  const fetchNotifs = async (force: boolean = false) => {
     if (!isSubscribed) return;
+    if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     try {
       const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
       const q = query(notifRef, orderBy("timestamp", "desc"), limit(10));
-      const snap = await getDocs(q);
+      let snap;
+      try {
+        snap = await getDocsFromServer(q);
+      } catch {
+        snap = await getDocs(q);
+      }
       const notifs: Notification[] = [];
-      snap.forEach((doc) => {
-        const data = doc.data();
+      snap.forEach((docSnap) => {
+        const data = docSnap.data();
         notifs.push({
-          id: doc.id,
+          id: docSnap.id,
           user: data.user,
           outlet: data.outlet,
           message: data.message,
-          timestamp: data.timestamp?.toDate ? data.timestamp.toDate().toISOString() : (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString())
+          timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString())
         });
       });
       if (isSubscribed) {
@@ -280,12 +351,23 @@ export function startNotificationListener(onUpdate: (notifications: Notification
     }
   };
 
-  fetchNotifs();
-  const interval = setInterval(fetchNotifs, 60000); // Poll once every 60s (0 continuous snapshot tokens)
+  fetchNotifs(true);
+  const interval = setInterval(() => fetchNotifs(false), 30000);
+  const handleVis = () => {
+    if (document.visibilityState === 'visible' && isSubscribed) {
+      fetchNotifs(true);
+    }
+  };
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVis);
+  }
 
   return () => {
     isSubscribed = false;
     clearInterval(interval);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVis);
+    }
   };
 }
 
@@ -298,6 +380,7 @@ export async function saveNotification(notification: any): Promise<boolean> {
       timestamp: typeof notification.timestamp === 'string' ? serverTimestamp() : notification.timestamp
     };
     await addDoc(notifRef, payload);
+    await pruneOldNotifications(50);
     return true;
   } catch (error) {
     console.error('Error saving notification:', error);
@@ -581,65 +664,150 @@ let lastBackupTimeByOutlet: Record<string, number> = {};
 // Throttling and batching Firestore writes per outlet to protect Firestore daily quota limits
 const lastFirestoreWriteByOutlet: Record<string, number> = {};
 const pendingFirestoreTimerByOutlet: Record<string, any> = {};
-const pendingFirestorePayloadByOutlet: Record<string, { email: string; data: Record<string, any>; extraGlobal?: Record<string, any> }> = {};
-const FIRESTORE_MIN_WRITE_INTERVAL_MS = 5000; // at most 1 write every 5 seconds per outlet to protect daily write quota
+const pendingFirestorePayloadByOutlet: Record<string, {
+  email: string;
+  data: Record<string, any>;
+  oldData?: Record<string, any>;
+  hasOldDataSnapshot: boolean;
+  extraGlobal?: Record<string, any>;
+}> = {};
+const pendingFirestoreWaitersByOutlet: Record<string, Array<(ok: boolean) => void>> = {};
+const FIRESTORE_MIN_WRITE_INTERVAL_MS = 2000;
+
+const ALLOWED_DASHBOARD_GLOBALS = [
+  'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance',
+  'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints',
+  'affiliateHistory', 'manpowerData', 'logisticItems', 'peminjamanRecords',
+  'logisticBeginningStocks', 'logisticPeriodPrices', 'monthlyCogsData',
+  'customSuppliers', 'promoSettings', 'bankingPromos', 'dailyStrategy',
+  'dailyVoidBills', 'dailyComplimentaryLedger', 'dailyGuestSatisfaction',
+  'dailyCityLedger', 'dailyGasLedger', 'dailyChemicalLedger', 'dailyCommodityLedger',
+  'dailyMainStoreLedger', 'dailyMainKitchenLedger', 'dailyCashLedger',
+  'dailySukandaLedger', 'dailyTgifLedger', 'dailySaungKubilLedger',
+  'dailyEverestLedger', 'dailyIkigaiLedger', 'dailyPanfilaLedger',
+  'dailyKebunkuLedger', 'dailyTargets', 'dailySales', 'dailyRecording',
+  'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
+] as const;
+
+const DASHBOARD_LIST_GLOBALS = new Set([
+  'staffList',
+  'leaveRecords',
+  'guestComplaints',
+  'affiliateHistory',
+  'bankingPromos',
+  'logisticItems',
+  'peminjamanRecords'
+]);
+
+function isNonEmptyFeatureValue(val: any): boolean {
+  if (val === undefined || val === null) return false;
+  if (Array.isArray(val)) return val.length > 0;
+  if (typeof val === 'object') return Object.keys(val).length > 0;
+  if (typeof val === 'number') return val !== 0;
+  if (typeof val === 'string') return val.trim().length > 0;
+  return Boolean(val);
+}
+
+function sanitizeGlobalField(gKey: string, rawVal: any): any | undefined {
+  if (rawVal === undefined || rawVal === null) return undefined;
+  const cleaned = cleanData(rawVal);
+  if (cleaned === undefined || cleaned === null) return undefined;
+  if (DASHBOARD_LIST_GLOBALS.has(gKey)) {
+    return Array.isArray(cleaned) ? cleaned : undefined;
+  }
+  if (gKey === 'customSuppliers') {
+    return Array.isArray(cleaned) ? cleaned : undefined;
+  }
+  return (typeof cleaned === 'object' && !Array.isArray(cleaned)) ? cleaned : undefined;
+}
 
 async function executeFirestoreWrite(
   email: string,
   outletId: string,
   dataToSave: Record<string, any>,
-  extraGlobalToSave?: Record<string, any>
+  extraGlobalToSave?: Record<string, any>,
+  oldDataToCompare?: Record<string, any>,
+  hasOldDataSnapshot: boolean = false
 ): Promise<boolean> {
   if (!checkQuota()) return false;
-  
-  // Background anonymous auth attempt for mobile/handphone users if not signed in, but don't block
+
   if (!auth.currentUser) {
     try {
       const { signInAnonymously } = await import('firebase/auth');
       await signInAnonymously(auth);
     } catch {
-      // Continue even without anonymous auth since Firestore rules permit dashboard write with valid payload
+      // Continue even without anonymous auth since rules permit valid dashboard payload
     }
   }
 
   try {
     const outletRef = doc(db, COLLECTION_NAME, outletId);
+    const safeEmail = (email || 'outlet-sync').trim().toLowerCase().slice(0, 128) || 'outlet-sync';
     const completeMonthsToMerge: Record<string, any> = {};
     const flatUpdates: Record<string, any> = {
       updatedAt: serverTimestamp(),
-      lastUpdatedBy: (email || 'outlet-sync').toLowerCase(),
+      lastUpdatedBy: safeEmail,
       isDeleted: false
     };
 
     let hasData = false;
     Object.entries(dataToSave).forEach(([monthIdx, monthData]) => {
       const mNum = parseInt(monthIdx, 10);
-      if (isNaN(mNum) || mNum < 0 || mNum > 11 || !monthData) return;
+      if (isNaN(mNum) || mNum < 0 || mNum > 11 || !monthData || typeof monthData !== 'object') return;
       const { monthlyData: _ignored, ...cleanMonth } = cleanData(monthData);
       completeMonthsToMerge[monthIdx] = cleanMonth;
-      flatUpdates[`monthlyData.${monthIdx}`] = cleanMonth;
-      hasData = true;
+
+      const oldMonth = oldDataToCompare?.[monthIdx];
+      if (oldMonth && typeof oldMonth === 'object') {
+        Object.entries(cleanMonth).forEach(([fKey, fVal]) => {
+          if (fVal === undefined) return;
+          if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
+          const oldFVal = oldMonth[fKey];
+          if (JSON.stringify(fVal) === JSON.stringify(oldFVal)) return;
+
+          if (
+            fVal && typeof fVal === 'object' && !Array.isArray(fVal) &&
+            oldFVal && typeof oldFVal === 'object' && !Array.isArray(oldFVal)
+          ) {
+            const oldKeys = Object.keys(oldFVal);
+            const newKeys = Object.keys(fVal);
+            const hasDeletedKeys = oldKeys.some(k => fVal[k] === undefined);
+            const allSubKeysSafe = newKeys.every(k => /^[a-zA-Z0-9_-]+$/.test(k));
+            if (!hasDeletedKeys && allSubKeysSafe && newKeys.length > 0) {
+              let subChanged = false;
+              newKeys.forEach(subKey => {
+                if (JSON.stringify(fVal[subKey]) !== JSON.stringify(oldFVal[subKey])) {
+                  flatUpdates[`monthlyData.${monthIdx}.${fKey}.${subKey}`] = fVal[subKey];
+                  subChanged = true;
+                }
+              });
+              if (subChanged) {
+                hasData = true;
+                return;
+              }
+            }
+          }
+
+          flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
+          hasData = true;
+        });
+      } else {
+        Object.entries(cleanMonth).forEach(([fKey, fVal]) => {
+          if (fVal === undefined) return;
+          if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
+          // If App.tsx had no prior snapshot for this month, skip empty defaults so concurrent data on server isn't cleared
+          if (hasOldDataSnapshot && !isNonEmptyFeatureValue(fVal)) return;
+          flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
+          hasData = true;
+        });
+      }
     });
 
-    const allowedGlobals = [
-      'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance',
-      'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints',
-      'affiliateHistory', 'manpowerData', 'logisticItems', 'peminjamanRecords',
-      'logisticBeginningStocks', 'logisticPeriodPrices', 'monthlyCogsData',
-      'customSuppliers', 'promoSettings', 'bankingPromos', 'dailyStrategy',
-      'dailyVoidBills', 'dailyComplimentaryLedger', 'dailyGuestSatisfaction',
-      'dailyCityLedger', 'dailyGasLedger', 'dailyChemicalLedger', 'dailyCommodityLedger',
-      'dailyMainStoreLedger', 'dailyMainKitchenLedger', 'dailyCashLedger',
-      'dailySukandaLedger', 'dailyTgifLedger', 'dailySaungKubilLedger',
-      'dailyEverestLedger', 'dailyIkigaiLedger', 'dailyPanfilaLedger',
-      'dailyKebunkuLedger', 'dailyTargets', 'dailySales', 'dailyRecording',
-      'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
-    ];
-
     if (extraGlobalToSave && typeof extraGlobalToSave === 'object') {
-      allowedGlobals.forEach(gKey => {
-        if (extraGlobalToSave[gKey] !== undefined) {
-          flatUpdates[gKey] = cleanData(extraGlobalToSave[gKey]);
+      ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
+        const sanitized = sanitizeGlobalField(gKey, extraGlobalToSave[gKey]);
+        if (sanitized !== undefined) {
+          flatUpdates[gKey] = sanitized;
           hasData = true;
         }
       });
@@ -647,28 +815,59 @@ async function executeFirestoreWrite(
 
     if (!hasData) return true;
 
-    // Use updateDoc with dot notation to protect other months from being clobbered!
     try {
       await updateDoc(outletRef, cleanData(flatUpdates));
     } catch (updateErr: any) {
-      // If document doesn't exist yet, create with setDoc
-      const initialPayload: Record<string, any> = {
-        updatedAt: serverTimestamp(),
-        lastUpdatedBy: (email || 'outlet-sync').toLowerCase(),
-        isDeleted: false,
-        monthlyData: completeMonthsToMerge
-      };
-      if (extraGlobalToSave && typeof extraGlobalToSave === 'object') {
-        allowedGlobals.forEach(gKey => {
-          if (extraGlobalToSave[gKey] !== undefined) {
-            initialPayload[gKey] = cleanData(extraGlobalToSave[gKey]);
-          }
-        });
+      const errCode = updateErr?.code || '';
+      const errMsg = String(updateErr?.message || '');
+      const isNotFound = errCode === 'not-found' || errMsg.includes('No document to update');
+      if (isNotFound) {
+        const initialPayload: Record<string, any> = {
+          updatedAt: serverTimestamp(),
+          lastUpdatedBy: safeEmail,
+          isDeleted: false,
+          monthlyData: completeMonthsToMerge
+        };
+        if (extraGlobalToSave && typeof extraGlobalToSave === 'object') {
+          ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
+            const sanitized = sanitizeGlobalField(gKey, extraGlobalToSave[gKey]);
+            if (sanitized !== undefined) {
+              initialPayload[gKey] = sanitized;
+            }
+          });
+        }
+        await setDoc(outletRef, cleanData(initialPayload), { merge: true });
+      } else {
+        throw updateErr;
       }
-      await setDoc(outletRef, cleanData(initialPayload), { merge: true });
     }
 
     lastFirestoreWriteByOutlet[outletId] = Date.now();
+    try {
+      const changedSections = Array.from(
+        new Set(
+          Object.keys(flatUpdates)
+            .filter((k) => k !== 'updatedAt' && k !== 'lastUpdatedBy' && k !== 'isDeleted')
+            .map((k) => (k.startsWith('monthlyData.') ? k.split('.')[2] || k : k))
+        )
+      ).slice(0, 5);
+      const safeOutlet = (outletId || 'OUTLET').trim().slice(0, 128) || 'OUTLET';
+      const notifMessage = (
+        changedSections.length > 0
+          ? `Menyimpan data ${changedSections.join(', ')}`
+          : `Menyimpan data outlet ${safeOutlet}`
+      ).slice(0, 2048);
+
+      await addDoc(collection(db, NOTIFICATIONS_COLLECTION), {
+        user: safeEmail,
+        outlet: safeOutlet,
+        message: notifMessage,
+        timestamp: serverTimestamp()
+      });
+      await pruneOldNotifications(50);
+    } catch {
+      // Do not fail data save if notification write/prune fails
+    }
     console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore.`);
     return true;
   } catch (error) {
@@ -685,79 +884,109 @@ export async function saveOutletData(
   extraGlobal?: Record<string, any>,
   isPriority: boolean = false
 ): Promise<boolean> {
-  // 1. Immediately save & synchronize to High-Availability Cloud Server API (instant cross-device sync)
+  // 1. Save to Cloud Server API (fast cache for same-instance reads)
   let serverSyncSuccess = false;
   try {
     const res = await fetch(`/api/sync/outlet/${encodeURIComponent(outletId)}`, {
       method: 'POST',
-      headers: { 
+      headers: {
         'Content-Type': 'application/json'
       },
       body: JSON.stringify({ data, email, extraGlobal })
     });
     if (res.ok) {
       serverSyncSuccess = true;
-      console.log(`[ServerSync] Outlet data (${outletId}) saved to cloud server for instant cross-device sync.`);
     }
   } catch (err) {
     console.warn('[ServerSync] Server endpoint notice:', err);
   }
 
-  // 2. Throttle and batch Firestore writes to protect daily token/quota
-  const now = Date.now();
-  const lastWrite = lastFirestoreWriteByOutlet[outletId] || 0;
-  const timeSinceLast = now - lastWrite;
-
-  // Accumulate pending payload
+  // 2. Accumulate pending Firestore payload cleanly
   if (!pendingFirestorePayloadByOutlet[outletId]) {
-    pendingFirestorePayloadByOutlet[outletId] = { email, data: {}, extraGlobal: {} };
+    pendingFirestorePayloadByOutlet[outletId] = {
+      email,
+      data: {},
+      oldData: oldData ? { ...oldData } : undefined,
+      hasOldDataSnapshot: oldData !== undefined,
+      extraGlobal: {}
+    };
   }
-  pendingFirestorePayloadByOutlet[outletId].email = email;
-  pendingFirestorePayloadByOutlet[outletId].data = {
-    ...pendingFirestorePayloadByOutlet[outletId].data,
+  const entry = pendingFirestorePayloadByOutlet[outletId];
+  entry.email = email;
+  entry.data = {
+    ...entry.data,
     ...data
   };
+  if (oldData !== undefined) {
+    entry.hasOldDataSnapshot = true;
+    entry.oldData = {
+      ...(entry.oldData || {}),
+      ...oldData
+    };
+  }
   if (extraGlobal) {
-    pendingFirestorePayloadByOutlet[outletId].extraGlobal = {
-      ...pendingFirestorePayloadByOutlet[outletId].extraGlobal,
+    entry.extraGlobal = {
+      ...entry.extraGlobal,
       ...extraGlobal
     };
   }
 
-  let firestoreSuccess = false;
-  // If high priority (e.g. deletion action) or throttle window elapsed, execute immediately
+  const flushOutletPayload = async (): Promise<boolean> => {
+    const payloadToExecute = pendingFirestorePayloadByOutlet[outletId];
+    delete pendingFirestorePayloadByOutlet[outletId];
+    const waiters = pendingFirestoreWaitersByOutlet[outletId] || [];
+    delete pendingFirestoreWaitersByOutlet[outletId];
+
+    let ok = false;
+    if (payloadToExecute) {
+      ok = await executeFirestoreWrite(
+        payloadToExecute.email,
+        outletId,
+        payloadToExecute.data,
+        payloadToExecute.extraGlobal,
+        payloadToExecute.oldData,
+        payloadToExecute.hasOldDataSnapshot
+      );
+    } else {
+      ok = true;
+    }
+
+    const resultOk = ok || (isQuotaExceeded() && serverSyncSuccess);
+    waiters.forEach(resolve => resolve(resultOk));
+    return resultOk;
+  };
+
+  const now = Date.now();
+  const lastWrite = lastFirestoreWriteByOutlet[outletId] || 0;
+  const timeSinceLast = now - lastWrite;
+
   if (isPriority || timeSinceLast >= FIRESTORE_MIN_WRITE_INTERVAL_MS) {
     if (pendingFirestoreTimerByOutlet[outletId]) {
       clearTimeout(pendingFirestoreTimerByOutlet[outletId]);
       delete pendingFirestoreTimerByOutlet[outletId];
     }
-    const payloadToExecute = pendingFirestorePayloadByOutlet[outletId];
-    delete pendingFirestorePayloadByOutlet[outletId];
-    firestoreSuccess = await executeFirestoreWrite(
-      payloadToExecute.email,
-      outletId,
-      payloadToExecute.data,
-      payloadToExecute.extraGlobal
-    );
-  } else {
-    // Within throttle window: schedule trailing write to execute once window expires
-    if (!pendingFirestoreTimerByOutlet[outletId]) {
-      const delay = FIRESTORE_MIN_WRITE_INTERVAL_MS - timeSinceLast;
-      pendingFirestoreTimerByOutlet[outletId] = setTimeout(async () => {
-        delete pendingFirestoreTimerByOutlet[outletId];
-        const pending = pendingFirestorePayloadByOutlet[outletId];
-        if (pending) {
-          delete pendingFirestorePayloadByOutlet[outletId];
-          await executeFirestoreWrite(pending.email, outletId, pending.data, pending.extraGlobal);
-        }
-      }, delay);
-    }
-    // Server sync already succeeded, so return true
-    firestoreSuccess = true;
+    return flushOutletPayload();
   }
 
-  // Return true if either server sync or firestore succeeded so user edits are confirmed
-  return serverSyncSuccess || firestoreSuccess;
+  // Coalesce throttled writes and resolve once the Firestore write actually finishes
+  return new Promise<boolean>((resolve) => {
+    if (!pendingFirestoreWaitersByOutlet[outletId]) {
+      pendingFirestoreWaitersByOutlet[outletId] = [];
+    }
+    pendingFirestoreWaitersByOutlet[outletId].push(resolve);
+
+    if (!pendingFirestoreTimerByOutlet[outletId]) {
+      const delay = Math.max(50, FIRESTORE_MIN_WRITE_INTERVAL_MS - timeSinceLast);
+      pendingFirestoreTimerByOutlet[outletId] = setTimeout(() => {
+        delete pendingFirestoreTimerByOutlet[outletId];
+        flushOutletPayload().catch(() => {
+          const waiters = pendingFirestoreWaitersByOutlet[outletId] || [];
+          delete pendingFirestoreWaitersByOutlet[outletId];
+          waiters.forEach(r => r(false));
+        });
+      }, delay);
+    }
+  });
 }
 
 export async function saveUserData(email: string, data: any, outletId?: string): Promise<boolean> {
@@ -775,27 +1004,24 @@ export async function saveUserData(email: string, data: any, outletId?: string):
   }
 }
 
-export async function fetchUserData(email: string, outletId?: string): Promise<any | null> {
-  const cacheKey = `BARN_OFFLINE_CACHE_${email.toLowerCase()}_${outletId || 'ALL'}`;
-  let combinedData: any = {};
-
-  // 1. Fetch from high-speed Server Sync API (instant across devices)
-  if (outletId) {
+async function fetchSingleOutletCombined(outletId: string): Promise<{ data: any; timestampMs: number } | null> {
+  const fetchServer = async () => {
     try {
       const sRes = await fetch(`/api/sync/outlet/${encodeURIComponent(outletId)}`);
       if (sRes.ok) {
         const sJson = await sRes.json();
-        if (sJson.outlet) {
-          combinedData = unpackOutletDocument(sJson.outlet);
+        if (sJson?.outlet) {
+          return sJson.outlet;
         }
       }
     } catch (e) {
-      console.warn('[ServerSync] Server fetchUserData notice:', e);
+      console.warn('[ServerSync] Server fetch notice:', e);
     }
-  }
+    return null;
+  };
 
-  // 2. Fetch from Firestore if quota allows, then merge
-  if (outletId && checkQuota()) {
+  const fetchFirestore = async () => {
+    if (!checkQuota()) return null;
     try {
       const outletRef = doc(db, COLLECTION_NAME, outletId);
       let outletSnap;
@@ -805,13 +1031,45 @@ export async function fetchUserData(email: string, outletId?: string): Promise<a
         outletSnap = await getDoc(outletRef);
       }
       if (outletSnap && outletSnap.exists()) {
-        const cloudData = unpackOutletDocument(outletSnap.data());
-        combinedData = mergeDeep(combinedData, cloudData);
+        return outletSnap.data();
       }
     } catch (e) {
       if (!isOfflineError(e)) {
         handleFirestoreError(e, OperationType.GET, `${COLLECTION_NAME}/${outletId}`);
       }
+    }
+    return null;
+  };
+
+  const [serverRaw, cloudRaw] = await Promise.all([fetchServer(), fetchFirestore()]);
+  if (!serverRaw && !cloudRaw) return null;
+
+  const serverMs = toTimestampMs(serverRaw?.updatedAt);
+  const cloudMs = toTimestampMs(cloudRaw?.updatedAt);
+
+  const serverUnpacked = serverRaw ? unpackOutletDocument(serverRaw) : null;
+  const cloudUnpacked = cloudRaw ? unpackOutletDocument(cloudRaw) : null;
+
+  if (cloudUnpacked && serverUnpacked) {
+    if (cloudMs >= serverMs) {
+      return { data: mergeDeep(serverUnpacked, cloudUnpacked), timestampMs: cloudMs };
+    }
+    return { data: mergeDeep(cloudUnpacked, serverUnpacked), timestampMs: serverMs };
+  }
+  if (cloudUnpacked) {
+    return { data: cloudUnpacked, timestampMs: cloudMs };
+  }
+  return { data: serverUnpacked, timestampMs: serverMs };
+}
+
+export async function fetchUserData(email: string, outletId?: string): Promise<any | null> {
+  const cacheKey = `BARN_OFFLINE_CACHE_${email.toLowerCase()}_${outletId || 'ALL'}`;
+  let combinedData: any = {};
+
+  if (outletId) {
+    const combined = await fetchSingleOutletCombined(outletId);
+    if (combined?.data) {
+      combinedData = combined.data;
     }
   }
 
@@ -825,7 +1083,6 @@ export async function fetchUserData(email: string, outletId?: string): Promise<a
     return {};
   }
 
-  // Save to local storage for future offline access
   try {
     safeStorage.setItem(cacheKey, JSON.stringify(combinedData));
   } catch (cacheErr) {}
@@ -836,31 +1093,25 @@ export async function fetchUserData(email: string, outletId?: string): Promise<a
 export async function fetchAllOutletsData(): Promise<Record<string, any> | null> {
   const cacheKey = "BARN_OFFLINE_CACHE_ALL_OUTLETS";
   const results: Record<string, any> = {};
+  const timestampById: Record<string, number> = {};
 
-  // 1. Fetch from server-side sync API
-  try {
-    const sRes = await fetch('/api/sync/all-outlets');
-    if (sRes.ok) {
-      const sJson = await sRes.json();
-      if (sJson.outlets && typeof sJson.outlets === 'object') {
-        Object.entries(sJson.outlets).forEach(([id, data]: [string, any]) => {
-          if (!data) return;
-          const filled = unpackOutletDocument(data);
-          results[id] = {
-            ...filled,
-            isDeleted: false,
-            _googleReview: data.googleReview || null,
-            _lastUpdated: data.updatedAt || null
-          };
-        });
+  const fetchServerAll = async () => {
+    try {
+      const sRes = await fetch('/api/sync/all-outlets');
+      if (sRes.ok) {
+        const sJson = await sRes.json();
+        if (sJson?.outlets && typeof sJson.outlets === 'object') {
+          return sJson.outlets as Record<string, any>;
+        }
       }
+    } catch (err) {
+      console.warn('[ServerSync] Fetch all outlets notice:', err);
     }
-  } catch (err) {
-    console.warn('[ServerSync] Fetch all outlets notice:', err);
-  }
+    return null;
+  };
 
-  // 2. Fetch from Firestore if quota allows and merge with latest
-  if (checkQuota()) {
+  const fetchFirestoreAll = async () => {
+    if (!checkQuota()) return null;
     try {
       const colRef = collection(db, COLLECTION_NAME);
       let snap;
@@ -869,23 +1120,78 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
       } catch {
         snap = await getDocs(colRef);
       }
+      const docsMap: Record<string, any> = {};
       snap.forEach(docSnap => {
-        const data = docSnap.data();
-        const filled = unpackOutletDocument(data);
-        const existing = results[docSnap.id];
-        const cloudUpdated = data.updatedAt?.toDate?.()?.toISOString() || null;
-        if (!existing || (cloudUpdated && (!existing._lastUpdated || cloudUpdated >= existing._lastUpdated))) {
-          results[docSnap.id] = {
-            ...filled,
-            isDeleted: false,
-            _googleReview: data.googleReview || null,
-            _lastUpdated: cloudUpdated || existing?._lastUpdated || null
-          };
-        }
+        docsMap[docSnap.id] = docSnap.data();
       });
+      return docsMap;
     } catch (err) {
       handleFirestoreError(err, OperationType.LIST, COLLECTION_NAME);
+      return null;
     }
+  };
+
+  const [serverOutlets, firestoreOutlets] = await Promise.all([fetchServerAll(), fetchFirestoreAll()]);
+
+  // Helper to resolve canonical key if alias matches OUTLETS
+  const resolveCanonicalId = (rawId: string): string => {
+    const trimmed = rawId.trim();
+    const matchedKnown = OUTLETS.find(o => {
+      const upO = o.toUpperCase();
+      const upRaw = trimmed.toUpperCase();
+      return upO === upRaw || upO === `SH ${upRaw}`;
+    });
+    return matchedKnown || trimmed;
+  };
+
+  if (serverOutlets) {
+    Object.entries(serverOutlets).forEach(([rawId, data]: [string, any]) => {
+      if (!data) return;
+      const id = resolveCanonicalId(rawId);
+      const ms = toTimestampMs(data.updatedAt);
+      const filled = unpackOutletDocument(data);
+      const existing = results[id];
+      const existingMs = timestampById[id] || 0;
+      if (!existing || ms >= existingMs) {
+        results[id] = {
+          ...(existing ? mergeDeep(existing, filled) : filled),
+          isDeleted: Boolean(data.isDeleted),
+          _googleReview: data.googleReview || existing?._googleReview || null,
+          _lastUpdated: toIsoStringSafe(data.updatedAt) || existing?._lastUpdated || null
+        };
+        timestampById[id] = ms;
+      }
+    });
+  }
+
+  if (firestoreOutlets) {
+    Object.entries(firestoreOutlets).forEach(([rawId, data]: [string, any]) => {
+      if (!data) return;
+      const id = resolveCanonicalId(rawId);
+      const cloudMs = toTimestampMs(data.updatedAt);
+      const filled = unpackOutletDocument(data);
+      const existing = results[id];
+      const existingMs = timestampById[id] || 0;
+      const cloudIso = toIsoStringSafe(data.updatedAt);
+
+      if (!existing || cloudMs >= existingMs) {
+        results[id] = {
+          ...(existing ? mergeDeep(existing, filled) : filled),
+          isDeleted: Boolean(data.isDeleted),
+          _googleReview: data.googleReview || existing?._googleReview || null,
+          _lastUpdated: cloudIso || existing?._lastUpdated || null
+        };
+        timestampById[id] = cloudMs;
+      } else {
+        // Even if server is newer, backfill any months/fields missing from server snapshot
+        results[id] = {
+          ...mergeDeep(filled, existing),
+          isDeleted: existing.isDeleted ?? Boolean(data.isDeleted),
+          _googleReview: existing._googleReview || data.googleReview || null,
+          _lastUpdated: existing._lastUpdated || cloudIso || null
+        };
+      }
+    });
   }
 
   if (Object.keys(results).length > 0) {
@@ -905,67 +1211,49 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
 export function startAllOutletsListener(onUpdate: (data: Record<string, any>) => void) {
   let isSubscribed = true;
   let lastKnownHash = '';
-  let lastKnownEtag = '';
+  let isPolling = false;
 
-  // Function to poll and sync from server API with ETag & CDN efficiency (zero snapshot token drain)
-  const pollServerSync = async () => {
-    if (!isSubscribed) return;
-    // Don't waste CDN requests if the tab is in the background
-    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+  const pollCombinedSync = async (forceCheck: boolean = false) => {
+    if (!isSubscribed || isPolling) return;
+    if (!forceCheck && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
       return;
     }
+    isPolling = true;
     try {
-      const headers: Record<string, string> = {};
-      if (lastKnownEtag) {
-        headers['If-None-Match'] = lastKnownEtag;
-      }
-      const res = await fetch('/api/sync/all-outlets', { headers });
-      
-      // If 304 Not Modified, data is unchanged - 0 bytes downloaded, save bandwidth & compute
-      if (res.status === 304) {
-        return;
-      }
-
-      if (res.ok) {
-        const etag = res.headers.get('ETag');
-        if (etag) lastKnownEtag = etag;
-
-        const json = await res.json();
-        if (json.outlets && typeof json.outlets === 'object') {
-          const processed: Record<string, any> = {};
-          Object.entries(json.outlets).forEach(([id, data]: [string, any]) => {
-            if (!data) return;
-            const filled = unpackOutletDocument(data);
-            processed[id] = {
-              ...filled,
-              isDeleted: false,
-              _googleReview: data.googleReview || null,
-              _lastUpdated: data.updatedAt || null
-            };
-          });
-          const newHash = JSON.stringify(processed);
-          if (newHash !== lastKnownHash) {
-            lastKnownHash = newHash;
-            onUpdate(processed);
-          }
+      const processed = await fetchAllOutletsData();
+      if (processed && Object.keys(processed).length > 0 && isSubscribed) {
+        const newHash = JSON.stringify(processed);
+        if (newHash !== lastKnownHash) {
+          lastKnownHash = newHash;
+          onUpdate(processed);
         }
       }
-    } catch (e) {
+    } catch {
       // Ignore background poll errors
+    } finally {
+      isPolling = false;
     }
   };
 
-  pollServerSync();
-  // Poll every 12 seconds to save Vercel CDN request limits and 0 Firestore reads
-  const pollInterval = setInterval(pollServerSync, 12000);
+  pollCombinedSync(true);
+  const pollInterval = setInterval(() => pollCombinedSync(false), 20000);
 
   const handleVisibilityChange = () => {
     if (document.visibilityState === 'visible' && isSubscribed) {
-      pollServerSync();
+      pollCombinedSync(true);
+    }
+  };
+  const handleRemotePulse = () => {
+    if (isSubscribed) {
+      pollCombinedSync(true);
     }
   };
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+  if (typeof window !== 'undefined') {
+    window.addEventListener('appNotificationReceived', handleRemotePulse);
+    window.addEventListener('appRemoteOutletUpdate', handleRemotePulse);
   }
 
   const cleanup = () => {
@@ -973,6 +1261,10 @@ export function startAllOutletsListener(onUpdate: (data: Record<string, any>) =>
     clearInterval(pollInterval);
     if (typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('appNotificationReceived', handleRemotePulse);
+      window.removeEventListener('appRemoteOutletUpdate', handleRemotePulse);
     }
   };
 
@@ -990,47 +1282,58 @@ export function startRealtimeListener(
   onStatusChange?: (status: 'connected' | 'disconnected' | 'reconnecting') => void
 ) {
   let isSubscribed = true;
+  let isFetching = false;
 
-  // Hanya mengambil data 1 kali saat halaman dibuka atau outletId berubah agar tidak menimpa ketikan
   const fetchData = async () => {
-    if (!isSubscribed) return;
+    if (!isSubscribed || isFetching) return;
+    isFetching = true;
     try {
-      const res = await fetch(`/api/sync/outlet/${encodeURIComponent(outletId)}`);
-      if (res.ok) {
-        const json = await res.json();
-        if (json.outlet && isSubscribed) {
-          const filled = unpackOutletDocument(json.outlet);
-          onUpdate(filled);
-          onStatusChange?.('connected');
-          return;
-        }
+      const combined = await fetchSingleOutletCombined(outletId);
+      if (combined?.data && isSubscribed) {
+        onUpdate(combined.data);
       }
-    } catch (e) {}
-
-    // Fallback: ambil 1 kali dari Firestore via getDoc (tanpa snapshot stream)
-    if (checkQuota()) {
-      try {
-        const outletRef = doc(db, COLLECTION_NAME, outletId);
-        const snap = await getDoc(outletRef);
-        if (snap.exists() && isSubscribed) {
-          const docData = snap.data();
-          if (docData) {
-            const filledMonthlyData = unpackOutletDocument(docData);
-            onUpdate(filledMonthlyData);
-          }
-        }
-        onStatusChange?.('connected');
-      } catch (error) {
-        handleFirestoreError(error, OperationType.GET, `${COLLECTION_NAME}/${outletId}`);
-      }
+      onStatusChange?.('connected');
+    } catch (error) {
+      handleFirestoreError(error, OperationType.GET, `${COLLECTION_NAME}/${outletId}`);
+    } finally {
+      isFetching = false;
     }
   };
 
   fetchData();
   onStatusChange?.('connected');
 
+  const handleRemoteOutletUpdate = (e: any) => {
+    const targetOutlet = e?.detail?.outlet;
+    if (
+      isSubscribed &&
+      (!targetOutlet || targetOutlet === 'ALL' || targetOutlet.trim().toUpperCase() === outletId.trim().toUpperCase())
+    ) {
+      fetchData();
+    }
+  };
+
+  const handleVisibilityChange = () => {
+    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && isSubscribed) {
+      fetchData();
+    }
+  };
+
+  if (typeof window !== 'undefined') {
+    window.addEventListener('appRemoteOutletUpdate', handleRemoteOutletUpdate);
+  }
+  if (typeof document !== 'undefined') {
+    document.addEventListener('visibilitychange', handleVisibilityChange);
+  }
+
   const cleanup = () => {
     isSubscribed = false;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('appRemoteOutletUpdate', handleRemoteOutletUpdate);
+    }
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', handleVisibilityChange);
+    }
   };
 
   activeListeners.push(cleanup);

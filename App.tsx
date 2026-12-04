@@ -241,6 +241,11 @@ const App: React.FC = () => {
   const maxDailyInputLimitRef = useRef<number>(2500);
   const flushPendingSyncRef = useRef<(() => Promise<boolean>) | null>(null);
   const isLoggingOutRef = useRef(false);
+  const seenNotifIdsRef = useRef<Set<string> | null>(null);
+  const selectedOutletRef = useRef<Outlet | undefined>(undefined);
+  useEffect(() => {
+    selectedOutletRef.current = user.selectedOutlet;
+  }, [user.selectedOutlet]);
 
   // Synchronize dynamic settings (like Batas Maksimal Input Harian) across users in real-time
   useEffect(() => {
@@ -417,12 +422,43 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!user.isLoggedIn) return;
+    if (!user.isLoggedIn && !isPublicView) return;
     const unsubscribe = startNotificationListener((notifs) => {
       setNotifications(notifs);
+      if (notifs.length === 0) {
+        if (seenNotifIdsRef.current === null) {
+          seenNotifIdsRef.current = new Set();
+        }
+        return;
+      }
+
+      if (seenNotifIdsRef.current === null) {
+        seenNotifIdsRef.current = new Set(notifs.map(n => n.id).filter(Boolean));
+        return;
+      }
+
+      const newlyArrived = notifs.filter(n => n.id && !seenNotifIdsRef.current!.has(n.id));
+      if (newlyArrived.length > 0) {
+        newlyArrived.forEach(n => {
+          if (n.id) seenNotifIdsRef.current!.add(n.id);
+        });
+        try {
+          window.dispatchEvent(new CustomEvent('appNotificationReceived', { detail: { notifications: newlyArrived } }));
+          const curOutlet = selectedOutletRef.current;
+          const matchingNotif = newlyArrived.find(n =>
+            !curOutlet || curOutlet === 'ALL' || !n.outlet || n.outlet === 'ALL' ||
+            n.outlet.trim().toUpperCase() === curOutlet.trim().toUpperCase()
+          );
+          if (matchingNotif) {
+            window.dispatchEvent(new CustomEvent('appRemoteOutletUpdate', { detail: { outlet: matchingNotif.outlet || curOutlet } }));
+          }
+        } catch {
+          // ignore
+        }
+      }
     });
     return unsubscribe;
-  }, [user.isLoggedIn, syncTrigger]);
+  }, [user.isLoggedIn, isPublicView, syncTrigger]);
   
   useEffect(() => {
     if (!globalData.staffList) return;
@@ -608,6 +644,23 @@ const App: React.FC = () => {
       activeCustomSuppliers = getStoredCustomSuppliers();
     }
 
+    const mergedDailyGSI: Record<string, any[]> = {
+      ...((globalData as any).dailyGSI || {})
+    };
+    for (let m = 0; m < 12; m++) {
+      const mGsi = outletMonthlyData[m.toString()]?.dailyGSI;
+      if (mGsi && typeof mGsi === 'object') {
+        Object.entries(mGsi).forEach(([dKey, rows]) => {
+          if (!mergedDailyGSI[dKey] || (Array.isArray(rows) && rows.length > 0)) {
+            mergedDailyGSI[dKey] = rows as any[];
+          }
+        });
+      }
+    }
+    if (monthBase.dailyGSI && typeof monthBase.dailyGSI === 'object') {
+      Object.assign(mergedDailyGSI, monthBase.dailyGSI);
+    }
+
     return {
       ...monthBase,
       dailyRecording: activeDailyRec,
@@ -615,54 +668,56 @@ const App: React.FC = () => {
         ...(monthBase.sales || {}),
         dailyRecording: activeDailyRec
       },
-      staffList,
-      leaveRecords,
+      staffList: (globalData.staffList && globalData.staffList.length > 0) ? globalData.staffList : staffList,
+      leaveRecords: (globalData.leaveRecords && globalData.leaveRecords.length > 0) ? globalData.leaveRecords : leaveRecords,
       logisticItems,
       manpowerData: mergedManpowerData,
       customSuppliers: activeCustomSuppliers,
       dailyOvertime: { ...(monthBase.dailyOvertime || {}), ...mergedDailyOvertime },
+      weeklyOvertime: { ...(globalData.weeklyOvertime || {}), ...(monthBase.weeklyOvertime || {}) },
+      dailyAttendance: { ...(globalData.dailyAttendance || {}), ...(monthBase.dailyAttendance || {}) },
+      dailyExternalAudit: { ...(globalData.dailyExternalAudit || {}), ...(monthBase.dailyExternalAudit || {}) },
+      dailyCPA: { ...(globalData.dailyCPA || {}), ...(monthBase.dailyCPA || {}) },
+      dailyGSI: mergedDailyGSI,
+      guestComplaints: (globalData.guestComplaints && globalData.guestComplaints.length > 0) ? globalData.guestComplaints : (monthBase.guestComplaints || []),
+      affiliateHistory: (globalData.affiliateHistory && globalData.affiliateHistory.length > 0) ? globalData.affiliateHistory : (monthBase.affiliateHistory || []),
       logisticBeginningStocks: mergedBeginningStocks,
       dailyLogisticRecords: mergedDailyRecords,
       peminjamanRecords: mergedPeminjaman,
       logisticPeriodPrices: mergedPeriodPrices
     } as AppState;
-  }, [outletMonthlyData, filters.month, globalData.manpowerData, globalData.customSuppliers]);
+  }, [outletMonthlyData, filters.month, globalData]);
 
   const dataRef = useRef<AppState>(currentData);
   useEffect(() => {
     dataRef.current = currentData;
   }, [currentData]);
 
-  // Synchronize globalData state with the current selected month's values (including fallbacks)
+  // Synchronize globalData state with the current selected month's values (without wiping populated globalData)
   useEffect(() => {
     const monthKey = filters.month;
     const monthData = outletMonthlyData[monthKey] || {};
     
-    // Fallback for staffList: find most recent non-empty staffList backwards
     let staffList = monthData.staffList;
-    if (!staffList) {
+    if (!staffList || staffList.length === 0) {
       for (let m = parseInt(monthKey) - 1; m >= 0; m--) {
-        if (outletMonthlyData[m.toString()]?.staffList) {
+        if (outletMonthlyData[m.toString()]?.staffList?.length > 0) {
           staffList = outletMonthlyData[m.toString()].staffList;
           break;
         }
       }
     }
-    if (!staffList) staffList = INITIAL_STATE.staffList;
 
-    // Fallback for leaveRecords: find most recent non-empty leaveRecords backwards
     let leaveRecords = monthData.leaveRecords;
-    if (!leaveRecords) {
+    if (!leaveRecords || leaveRecords.length === 0) {
       for (let m = parseInt(monthKey) - 1; m >= 0; m--) {
-        if (outletMonthlyData[m.toString()]?.leaveRecords) {
+        if (outletMonthlyData[m.toString()]?.leaveRecords?.length > 0) {
           leaveRecords = outletMonthlyData[m.toString()].leaveRecords;
           break;
         }
       }
     }
-    if (!leaveRecords) leaveRecords = INITIAL_STATE.leaveRecords;
 
-    // Consolidate manpower across all months so switching months preserves filled manpower
     const mergedMp: Record<string, any> = {};
     for (let m = 0; m < 12; m++) {
       const mData = outletMonthlyData[m.toString()];
@@ -676,8 +731,8 @@ const App: React.FC = () => {
 
     setGlobalDataState(prev => ({
       ...prev,
-      staffList,
-      leaveRecords,
+      staffList: (staffList && staffList.length > 0) ? staffList : (prev.staffList || INITIAL_STATE.staffList),
+      leaveRecords: (leaveRecords && leaveRecords.length > 0) ? leaveRecords : (prev.leaveRecords || INITIAL_STATE.leaveRecords),
       manpowerData: Object.keys(mergedMp).length > 0 ? { ...(prev.manpowerData || {}), ...mergedMp } : (prev.manpowerData || {}),
       dailyOvertime: { ...(prev.dailyOvertime || {}), ...(monthData.dailyOvertime || {}) },
       weeklyOvertime: { ...(prev.weeklyOvertime || {}), ...(monthData.weeklyOvertime || {}) },
@@ -1010,40 +1065,9 @@ const App: React.FC = () => {
   const setGlobalData = useCallback((updater: any) => {
     setGlobalDataState(prev => {
       const next = typeof updater === 'function' ? updater(prev) : { ...prev, ...updater };
-      
-      try {
-        // Replicate these changes directly into the current active month in outletMonthlyDataState!
-        setOutletMonthlyDataState(prevMonths => {
-          const mKey = filters.month;
-          const nextMonths: Record<string, any> = {
-            ...prevMonths,
-            [mKey]: {
-              ...INITIAL_STATE,
-              ...(prevMonths[mKey] || {}),
-              ...next
-            }
-          };
-          if (next.manpowerData && typeof next.manpowerData === 'object') {
-            for (let m = 0; m < 12; m++) {
-              const k = m.toString();
-              nextMonths[k] = {
-                ...INITIAL_STATE,
-                ...(nextMonths[k] || {}),
-                manpowerData: {
-                  ...(nextMonths[k]?.manpowerData || {}),
-                  ...next.manpowerData
-                }
-              };
-            }
-          }
-          return nextMonths;
-        });
-      } catch (e) {
-        console.error(e);
-      }
       return next;
     });
-  }, [filters.month]);
+  }, []);
 
   const setOutletMonthlyData = useCallback((updater: any) => {
     setOutletMonthlyDataState(prev => {
@@ -1100,14 +1124,16 @@ const App: React.FC = () => {
         } catch (e) {}
       }
 
-      // 2. Fetch user data with 3.5s timeout safety to prevent infinite spinner
+      // 2. Fetch authoritative user data from Firestore + Server with 10s safety timeout
+      let didTimeout = false;
       let cloudData: any = await Promise.race([
         fetchUserData(cleanEmail, outletKey),
         new Promise<any>((resolve) => {
           setTimeout(() => {
-            console.warn('[handleLogin] fetchUserData timeout, proceeding with local fallback');
+            didTimeout = true;
+            console.warn('[handleLogin] fetchUserData timeout, using local fallback while retrying');
             resolve(null);
-          }, 3500);
+          }, 10000);
         })
       ]);
 
@@ -1132,7 +1158,10 @@ const App: React.FC = () => {
             if (pendingOutletStr) {
               const parsedOutlet = JSON.parse(pendingOutletStr);
               Object.keys(parsedOutlet).forEach(mKey => {
-                cloudData[mKey] = parsedOutlet[mKey];
+                cloudData[mKey] = {
+                  ...(cloudData[mKey] || {}),
+                  ...parsedOutlet[mKey]
+                };
               });
             }
             showToast("Data tersimpan Anda telah berhasil disinkronkan ke Firebase.", "info");
@@ -1142,30 +1171,26 @@ const App: React.FC = () => {
         }
       }
 
-      // If cloudData is empty/null, restore immediately from local backup to prevent data loss on refresh
-      if (!cloudData && localBackupData) {
+      // Only restore from localBackupData if remote cloudData is empty/unavailable (never let stale local backup overwrite newer remote data!)
+      const hasCloudContent = cloudData && typeof cloudData === 'object' && Object.keys(cloudData).length > 0;
+      if (!hasCloudContent && localBackupData) {
         cloudData = {
           ...(localBackupData.outletMonthlyData || {}),
           ...(localBackupData.globalData || {})
         };
-      } else if (cloudData && localBackupData) {
-        // Merge cloud data with recent uncommitted local inputs so nothing is lost
-        const backupMonthly = localBackupData.outletMonthlyData || {};
-        const backupGlobal = localBackupData.globalData || {};
-        cloudData = {
-          ...cloudData,
-          ...backupGlobal,
-          ...Object.fromEntries(
-            Object.entries(backupMonthly).map(([mKey, mVal]: [string, any]) => [
-              mKey,
-              { ...(cloudData[mKey] || {}), ...mVal }
-            ])
-          )
-        };
       }
 
-      if (!cloudData) {
+      if (!cloudData || Object.keys(cloudData).length === 0) {
         cloudData = { ...INITIAL_STATE };
+      }
+
+      // If initial fetch timed out, trigger a silent background re-fetch once network responds
+      if (didTimeout) {
+        setTimeout(() => {
+          try {
+            window.dispatchEvent(new CustomEvent('appRemoteOutletUpdate', { detail: { outlet: outletKey } }));
+          } catch {}
+        }, 1500);
       }
 
       if (cloudData) {
@@ -1435,11 +1460,8 @@ const App: React.FC = () => {
     setSyncStatus('syncing');
     if (syncTimeout.current) clearTimeout(syncTimeout.current);
     
-    const performSync = async (): Promise<boolean> => {
+    const performSync = async (forcePriority: boolean = false): Promise<boolean> => {
       flushPendingSyncRef.current = null;
-      let gSuccess = true;
-      let oSuccess = true;
-
       const oldOutletData: Record<string, any> = {};
       Object.keys(changedMonths).forEach(monthKey => {
         if (lastSyncedOutlet.current[monthKey]) {
@@ -1451,15 +1473,39 @@ const App: React.FC = () => {
         }
       });
 
-      const isPriority = isPrioritySync.current;
+      // Mirror root-compatible feature keys if they changed in any updated month
+      const extraPayloadToSync: Record<string, any> = globalChanged ? { ...changedGlobalFields } : {};
+      const rootFeatureKeys = [
+        'logisticItems', 'logisticBeginningStocks', 'dailyLogisticRecords',
+        'peminjamanRecords', 'logisticPeriodPrices', 'monthlyCogsData', 'customSuppliers',
+        'promoSettings', 'bankingPromos', 'dailyStrategy', 'dailyVoidBills',
+        'dailyComplimentaryLedger', 'dailyCityLedger', 'dailyGasLedger',
+        'dailyChemicalLedger', 'dailyCommodityLedger', 'dailyMainStoreLedger',
+        'dailyMainKitchenLedger', 'dailyCashLedger', 'dailySukandaLedger',
+        'dailyTgifLedger', 'dailySaungKubilLedger', 'dailyEverestLedger',
+        'dailyIkigaiLedger', 'dailyPanfilaLedger', 'dailyKebunkuLedger',
+        'dailyTargets', 'dailySales', 'dailyRecording', 'sales',
+        'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
+      ];
+      Object.entries(changedMonths).forEach(([mKey, mVal]) => {
+        if (!mVal || typeof mVal !== 'object') return;
+        const oldMVal = oldOutletData[mKey];
+        rootFeatureKeys.forEach(rk => {
+          if (mVal[rk] !== undefined && JSON.stringify(mVal[rk]) !== JSON.stringify(oldMVal?.[rk])) {
+            extraPayloadToSync[rk] = mVal[rk];
+          }
+        });
+      });
+
+      const isPriority = Boolean(forcePriority || isPrioritySync.current);
       isPrioritySync.current = false;
 
-      oSuccess = await saveOutletData(
+      const oSuccess = await saveOutletData(
         user.email, 
         user.selectedOutlet!, 
         changedMonths, 
         oldOutletData,
-        globalChanged ? changedGlobalFields : undefined,
+        Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
         isPriority
       );
 
@@ -1477,7 +1523,7 @@ const App: React.FC = () => {
         setSyncStatus('online');
         persistSyncedHashes();
         
-        // Clear pending items on successful database confirmation
+        // Clear pending items only after Firestore confirms persistence
         try {
           const emailKey = user.email!.toLowerCase();
           const outletKey = user.selectedOutlet!;
@@ -1494,13 +1540,13 @@ const App: React.FC = () => {
       }
     };
 
-    flushPendingSyncRef.current = performSync;
+    const runPriorityNow = isPrioritySync.current;
+    flushPendingSyncRef.current = () => performSync(true);
 
-    if (isPrioritySync.current) {
-      isPrioritySync.current = false;
-      performSync();
+    if (runPriorityNow) {
+      performSync(true);
     } else {
-      syncTimeout.current = setTimeout(performSync, 1200);
+      syncTimeout.current = setTimeout(() => performSync(false), 800);
     }
 
     return () => {
@@ -1596,9 +1642,17 @@ const App: React.FC = () => {
       user.email, 
       user.selectedOutlet,
       (newData) => {
-        const { staffList, leaveRecords, dailyOvertime, dailyAttendance, dailyExternalAudit, dailyCPA, guestComplaints, affiliateHistory, ...rest } = newData;
+        const {
+          staffList, leaveRecords, dailyOvertime, weeklyOvertime, manpowerData,
+          dailyAttendance, dailyExternalAudit, dailyCPA, dailyGSI,
+          guestComplaints, affiliateHistory, ...rest
+        } = newData;
         
-        const globalFields = ['staffList', 'leaveRecords', 'dailyOvertime', 'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'guestComplaints', 'affiliateHistory'];
+        const globalFields = [
+          'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'manpowerData',
+          'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'dailyGSI',
+          'guestComplaints', 'affiliateHistory'
+        ];
 
         setGlobalDataState(prev => {
           let hasChange = false;
@@ -1876,26 +1930,6 @@ const App: React.FC = () => {
           };
         }
 
-        // If manpowerData is updated, replicate it across all 12 months in outletMonthlyData
-        // so that switching months never encounters empty manpowerData!
-        if (monthlyUpdates.manpowerData) {
-          const nextMonths: Record<string, any> = { ...prev };
-          for (let m = 0; m < 12; m++) {
-            const mKey = m.toString();
-            const existingMonth = nextMonths[mKey] || INITIAL_STATE;
-            nextMonths[mKey] = {
-              ...existingMonth,
-              manpowerData: monthlyUpdates.manpowerData
-            };
-          }
-          nextMonths[monthKey] = {
-            ...currentMonthBase,
-            ...monthlyUpdates,
-            manpowerData: monthlyUpdates.manpowerData
-          };
-          return nextMonths;
-        }
-
         // Also ensure that if dates belong to specific month indices, those months in prev are also updated
         const targetMonthsToUpdate: Record<string, Record<string, any>> = {};
         if (monthlyUpdates.dailyRecording) {
@@ -1977,51 +2011,13 @@ const App: React.FC = () => {
       const nextMonthData = {
         ...INITIAL_STATE,
         ...currentMonthBase,
-        ...rest,
-        ...globalUpdates
+        ...rest
       };
 
-      const next = {
+      const next: Record<string, any> = {
         ...prev,
         [monthKey]: nextMonthData
       };
-
-      // Propagate global updates (staffList, manpowerData, etc.) cleanly to all 12 months
-      if (Object.keys(globalUpdates).length > 0) {
-        for (let m = 0; m < 12; m++) {
-          const mk = m.toString();
-          next[mk] = {
-            ...(next[mk] || INITIAL_STATE),
-            ...globalUpdates
-          };
-        }
-      }
-
-      // Propagate logistics fields to all months ONLY if logistics was explicitly updated
-      const logisticsKeys = [
-        'logisticItems',
-        'logisticPeriodPrices',
-        'logisticBeginningStocks',
-        'dailyLogisticRecords',
-        'peminjamanRecords'
-      ];
-
-      const hasLogisticsUpdate = (typeof updater === 'object' && updater !== null && logisticsKeys.some(k => (updater as any)[k] !== undefined)) ||
-        (typeof updater === 'string' && logisticsKeys.includes(updater));
-
-      if (hasLogisticsUpdate) {
-        logisticsKeys.forEach(key => {
-          if (rest[key] !== undefined) {
-            for (let m = 0; m < 12; m++) {
-              const mKey = String(m);
-              next[mKey] = {
-                ...(next[mKey] || INITIAL_STATE),
-                [key]: rest[key]
-              };
-            }
-          }
-        });
-      }
 
       // If expenses or daily ledgers are updated for dates in other months, sync to those target months as well
       const expenseKeys = [
