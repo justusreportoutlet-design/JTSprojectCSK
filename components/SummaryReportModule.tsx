@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppState, LedgerItem, Outlet } from '../types';
-import { OUTLETS, INITIAL_STATE, getAreaForOutlet, getActiveOutletNames, findOutletData, getOutletMonthData, extractAllGSIEntries } from '../constants';
+import { INITIAL_STATE, getAreaForOutlet, getActiveOutletNames, findOutletData, getStrictOutletMonthData, extractAllGSIEntries, isOutletInactive, isDateInPeriod } from '../constants';
 import { motion, AnimatePresence } from 'motion/react';
 import ExcelJS from 'exceljs';
 import ShareActions from './ShareActions';
@@ -43,6 +43,31 @@ export const SummaryReportModule: React.FC<Props> = ({
 
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]))
+      .filter(name => !isOutletInactive(name) && !(findOutletData(allMonthlyData, name) as any)?.isDeleted);
+  }, [allMonthlyData, outletConfigVersion]);
 
   const isOutletLocked = Boolean(lockedOutlet);
   const propSelectedOutlet = lockedOutlet || rawPropSelectedOutlet;
@@ -52,19 +77,25 @@ export const SummaryReportModule: React.FC<Props> = ({
     ? (lockedOutlet as string)
     : isRegionalView 
       ? (propSelectedOutlet || 'ALL')
-      : (propSelectedOutlet || 'SH THE BARN');
+      : (propSelectedOutlet || activeOutletsList[0] || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
 
-  React.useEffect(() => {
+  useEffect(() => {
     if (lockedOutlet) {
       setActiveOutlet(lockedOutlet);
     } else if (!isRegionalView && propSelectedOutlet) {
       setActiveOutlet(propSelectedOutlet);
     } else if (isRegionalView) {
-      setActiveOutlet(propSelectedOutlet || 'ALL');
+      if (propSelectedOutlet && propSelectedOutlet !== 'ALL' && !isOutletInactive(propSelectedOutlet)) {
+        setActiveOutlet(propSelectedOutlet);
+      } else if (activeOutlet !== 'ALL' && isOutletInactive(activeOutlet)) {
+        setActiveOutlet('ALL');
+      } else {
+        setActiveOutlet(propSelectedOutlet || 'ALL');
+      }
     }
-  }, [lockedOutlet, propSelectedOutlet, isRegionalView]);
+  }, [lockedOutlet, propSelectedOutlet, isRegionalView, outletConfigVersion]);
 
   const [activeSection, setActiveSection] = useState<'ALL' | 'REKAPAN_SUMMARY' | 'RATIOS' | 'COGS' | 'EXPENSES' | 'ENERGY' | 'FLOOR' | 'SUPPLIER' | 'LEDGERS' | 'MATRIX'>('ALL');
 
@@ -92,29 +123,29 @@ export const SummaryReportModule: React.FC<Props> = ({
     if (allMonthlyData) {
       const outletData = findOutletData(allMonthlyData, outletName);
       if (outletData) {
-        const mData = getOutletMonthData(outletData, mIdx, yVal) || {};
+        const mData = getStrictOutletMonthData(outletData, mIdx, yVal) || {};
         const allGsi = extractAllGSIEntries(outletData);
         return {
           ...INITIAL_STATE,
-          ...outletData,
           ...mData,
+          staffList: mData.staffList || outletData.staffList || [],
           dailyGSI: {
             ...allGsi,
-            ...(outletData.dailyGSI || {}),
             ...(mData.dailyGSI || {})
           },
+          dailyGoogleReview: {
+            ...(outletData.dailyGoogleReview || {}),
+            ...(mData.dailyGoogleReview || {})
+          },
           sales: {
-            ...(outletData.sales || {}),
+            ...INITIAL_STATE.sales,
             ...(mData.sales || {}),
             dailyRecording: {
-              ...(outletData.dailyRecording || {}),
-              ...((outletData.sales && outletData.sales.dailyRecording) || {}),
               ...(mData.dailyRecording || {}),
               ...((mData.sales && mData.sales.dailyRecording) || {})
             }
           },
           expenses: {
-            ...(outletData.expenses || {}),
             ...(mData.expenses || {})
           }
         } as AppState;
@@ -152,9 +183,14 @@ export const SummaryReportModule: React.FC<Props> = ({
     let total = 0;
     let count = 0;
     const items: (LedgerItem & { date: string })[] = [];
+    const [pY, pM] = filterMonthPrefix.split('-').map(Number);
+    const hasPrefixParts = !isNaN(pY) && !isNaN(pM) && pM >= 1 && pM <= 12;
 
     Object.entries(records).forEach(([dateStr, list]) => {
-      if (dateStr.startsWith(filterMonthPrefix) && Array.isArray(list)) {
+      const inPeriod = hasPrefixParts
+        ? isDateInPeriod(dateStr, pY, pM - 1)
+        : dateStr.startsWith(filterMonthPrefix);
+      if (inPeriod && Array.isArray(list)) {
         list.forEach(item => {
           if (item && item.price) {
             const qty = Number(item.qty) || 1;
@@ -172,9 +208,9 @@ export const SummaryReportModule: React.FC<Props> = ({
 
   // Calculate detailed summary per outlet (Strictly single outlet for login session / lockedOutlet, or all outlets for Regional)
   const outletSummaries = useMemo(() => {
-    const allKnownOutlets = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]));
+    const allKnownOutlets = activeOutletsList;
     const targetOutlets = lockedOutlet
-      ? [lockedOutlet]
+      ? (isOutletInactive(lockedOutlet) || (findOutletData(allMonthlyData, lockedOutlet) as any)?.isDeleted ? [] : [lockedOutlet])
       : isRegionalView
         ? (activeOutlet === 'ALL' || !activeOutlet ? allKnownOutlets : [activeOutlet])
         : [activeOutlet];
@@ -187,7 +223,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       let totalCovers = 0;
       if (state.sales?.dailyRecording) {
         Object.entries(state.sales.dailyRecording).forEach(([dateStr, dSales]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             const rev = Number(dSales.revenue) || 
               ((Number(dSales.dineInRevenue) || 0) + (Number(dSales.takeAwayRevenue) || 0) + (Number(dSales.goFoodRevenue) || 0) + (Number(dSales.grabFoodRevenue) || 0));
             mtdRevenue += rev;
@@ -227,7 +263,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       let expensesCommodity = 0;
       if (state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             expensesCommodity += Number(exp.commodity) || 0;
           }
         });
@@ -273,7 +309,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       // Fallback to state.expenses if ledgers empty
       if (totalPattyCashExpense === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             const expTotal = (Number(exp.nonCommodity) || 0) + (Number(exp.maintenance) || 0) + (Number(exp.asset) || 0) + 
                              (Number(exp.casual) || 0) + (Number(exp.atk) || 0) + (Number(exp.thirdParty) || 0) + (Number(exp.cash) || 0);
             totalPattyCashExpense += expTotal;
@@ -290,7 +326,7 @@ export const SummaryReportModule: React.FC<Props> = ({
 
       if (state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             electricityCost += Number(exp.electricity) || 0;
             waterCost += Number(exp.water) || 0;
             gasCost += Number(exp.gas) || 0;
@@ -360,7 +396,7 @@ export const SummaryReportModule: React.FC<Props> = ({
         complimentary: complimentaryRes
       };
     });
-  }, [data, allMonthlyData, activeOutlet, monthKey, selectedMonth, selectedYear]);
+  }, [data, allMonthlyData, activeOutlet, monthKey, selectedMonth, selectedYear, activeOutletsList, lockedOutlet]);
 
   // Grand totals across selected outlets
   const grandTotal = useMemo(() => {
@@ -419,8 +455,8 @@ export const SummaryReportModule: React.FC<Props> = ({
   // Aggregated summary recap items (scoped to lockedOutlet if locked)
   const allOutletsRecapItems = useMemo<OutletSummaryRecapItem[]>(() => {
     const allKnownOutlets = lockedOutlet
-      ? [lockedOutlet]
-      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]));
+      ? (isOutletInactive(lockedOutlet) || (findOutletData(allMonthlyData, lockedOutlet) as any)?.isDeleted ? [] : [lockedOutlet])
+      : activeOutletsList;
     return allKnownOutlets.map((outletName, idx) => {
       const state = getOutletMonthState(outletName);
       
@@ -428,7 +464,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       let mtdRevenue = 0;
       if (state.sales?.dailyRecording) {
         Object.entries(state.sales.dailyRecording).forEach(([dateStr, d]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             const rev = Number(d?.revenue) || 
               ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
             if (rev > 0) mtdRevenue += rev;
@@ -460,7 +496,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (cashRetailFoodBelanja === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             cashRetailFoodBelanja += (Number(exp.commodity) || 0) + (Number(exp.cash) || 0);
           }
         });
@@ -473,7 +509,7 @@ export const SummaryReportModule: React.FC<Props> = ({
 
       if (state.dailyChemicalLedger) {
         Object.entries(state.dailyChemicalLedger).forEach(([dateStr, list]) => {
-          if (dateStr.startsWith(monthKey) && Array.isArray(list)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(list)) {
             list.forEach(item => {
               if (item && item.price) {
                 const qty = Number(item.qty) || 1;
@@ -494,7 +530,7 @@ export const SummaryReportModule: React.FC<Props> = ({
 
       if (state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             if (chemicalTotal === 0) chemicalTotal += Number(exp.chemical) || 0;
             if (stationaryTotal === 0) stationaryTotal += Number((exp as any).stationary) || 0;
             if (marketingTotal === 0) marketingTotal += Number((exp as any).marketing) || 0;
@@ -507,7 +543,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (stationaryTotal === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             stationaryTotal += Number(exp.atk) || 0;
           }
         });
@@ -519,7 +555,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (maintenanceTotal === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             maintenanceTotal += Number(exp.maintenance) || 0;
           }
         });
@@ -552,7 +588,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       });
       if (actualPattyCash === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             actualPattyCash += (Number(exp.nonCommodity) || 0) + (Number(exp.maintenance) || 0) + 
                                (Number(exp.asset) || 0) + (Number(exp.casual) || 0) + 
                                (Number(exp.atk) || 0) + (Number(exp.thirdParty) || 0) + (Number(exp.cash) || 0);
@@ -574,7 +610,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (opexNonCommodity === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             opexNonCommodity += Number(exp.nonCommodity) || 0;
           }
         });
@@ -586,7 +622,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (opexCommodity === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             opexCommodity += Number(exp.commodity) || 0;
           }
         });
@@ -598,7 +634,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (opexAtk === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             opexAtk += Number(exp.atk) || 0;
           }
         });
@@ -612,7 +648,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (opexAsset === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             opexAsset += Number(exp.asset) || 0;
           }
         });
@@ -624,7 +660,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (opexCasual === 0 && state.expenses) {
         Object.entries(state.expenses).forEach(([dateStr, exp]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             opexCasual += Number(exp.casual) || 0;
           }
         });
@@ -724,7 +760,7 @@ export const SummaryReportModule: React.FC<Props> = ({
 
       if (state.dailyGSI) {
         Object.entries(state.dailyGSI).forEach(([dateStr, rows]: [string, any]) => {
-          if (dateStr.startsWith(monthKey) && Array.isArray(rows)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(rows)) {
             rows.forEach((r: any) => {
               const exc = Number(r.excellent) || 0;
               const gd = Number(r.good) || 0;
@@ -760,13 +796,31 @@ export const SummaryReportModule: React.FC<Props> = ({
       const validCats = [gsiQos, gsiQof, gsiQob, gsiAos, gsiVfm].filter(v => v > 0);
       const gsiScorePercent = validCats.length > 0 ? validCats.reduce((a, b) => a + b, 0) / validCats.length : 0;
 
-      // 7. Google Review
+      // 7. Google Review (Strictly period-isolated)
       let grRating = 0;
       let grTotalReviews = 0;
-      if ((state as any).googleReviews?.[monthKey]) {
+      const dailyGR = (state as any).dailyGoogleReview;
+      if (dailyGR && typeof dailyGR === 'object') {
+        let s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
+        Object.entries(dailyGR).forEach(([dateStr, d]: [string, any]) => {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && d) {
+            s1 += Number(d.stars1) || 0;
+            s2 += Number(d.stars2) || 0;
+            s3 += Number(d.stars3) || 0;
+            s4 += Number(d.stars4) || 0;
+            s5 += Number(d.stars5) || 0;
+          }
+        });
+        const totalDailyRevs = s1 + s2 + s3 + s4 + s5;
+        if (totalDailyRevs > 0) {
+          grTotalReviews = totalDailyRevs;
+          grRating = Number((((s1 * 1) + (s2 * 2) + (s3 * 3) + (s4 * 4) + (s5 * 5)) / totalDailyRevs).toFixed(2));
+        }
+      }
+      if (grTotalReviews === 0 && (state as any).googleReviews?.[monthKey]) {
         grRating = Number((state as any).googleReviews[monthKey].rating) || 0;
         grTotalReviews = Number((state as any).googleReviews[monthKey].totalReviews) || 0;
-      } else if (state.googleReview) {
+      } else if (grTotalReviews === 0 && state.googleReview && (!(state.googleReview as any).periodKey || (state.googleReview as any).periodKey === monthKey)) {
         grRating = Number(state.googleReview.currentRating) || 0;
         grTotalReviews = Number(state.googleReview.totalReview) || 0;
       }
@@ -777,7 +831,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       let cpaService = 0;
       if (state.dailyCPA) {
         Object.entries(state.dailyCPA).forEach(([dateStr, entries]: [string, any]) => {
-          if (dateStr.startsWith(monthKey) && Array.isArray(entries)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(entries)) {
             entries.forEach((e: any) => {
               const cat = String(e.category || '').toUpperCase();
               if (cat.includes('FOOD')) cpaFood++;
@@ -789,7 +843,7 @@ export const SummaryReportModule: React.FC<Props> = ({
       }
       if (state.guestComplaints && Array.isArray(state.guestComplaints)) {
         state.guestComplaints.forEach((c: any) => {
-          if (String(c.date || '').startsWith(monthKey)) {
+          if (isDateInPeriod(String(c.date || ''), selectedYear, selectedMonth)) {
             const cat = String(c.category || c.type || '').toUpperCase();
             if (cat.includes('FOOD')) cpaFood++;
             else if (cat.includes('BEV')) cpaBeverage++;
@@ -882,7 +936,7 @@ export const SummaryReportModule: React.FC<Props> = ({
         isPattyCashOver
       };
     });
-  }, [allMonthlyData, data, monthKey, selectedMonth, selectedYear]);
+  }, [allMonthlyData, data, monthKey, selectedMonth, selectedYear, activeOutletsList, lockedOutlet]);
 
   // Aggregated items across all categories and outlets for Matrix Belanja
   const rawMatrixItems = useMemo(() => {
@@ -1515,7 +1569,7 @@ export const SummaryReportModule: React.FC<Props> = ({
             <i className="fas fa-layer-group text-xs"></i>
             <span>ALL OUTLETS (SEMUA OUTLET)</span>
           </button>
-          {OUTLETS.map(outlet => (
+          {activeOutletsList.map(outlet => (
             <button
               key={outlet}
               onClick={() => setActiveOutlet(outlet)}
@@ -2475,7 +2529,7 @@ export const SummaryReportModule: React.FC<Props> = ({
             {matrixViewMode === 'OUTLET_PIVOT' && !isOutletLocked && (
               <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/90 shadow-xl">
                 {(() => {
-                  const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet]);
+                  const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? (activeOutletsList as Outlet[]) : [activeOutlet as Outlet]);
                   return (
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>

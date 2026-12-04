@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppState, LedgerItem, Outlet } from '../types';
-import { OUTLETS, INITIAL_STATE } from '../constants';
+import { INITIAL_STATE, getActiveOutletNames, isOutletInactive, findOutletData, getStrictOutletMonthData, getAreaForOutlet } from '../constants';
 import ShareActions from './ShareActions';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -115,6 +115,35 @@ export const PattyCashExpenseModule: React.FC<Props> = ({
 
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]))
+      .filter(name => {
+        if (isOutletInactive(name) || (findOutletData(allMonthlyData, name) as any)?.isDeleted) return false;
+        if (selectedArea && selectedArea !== 'ALL' && getAreaForOutlet(name) !== selectedArea) return false;
+        return true;
+      });
+  }, [allMonthlyData, outletConfigVersion, selectedArea]);
 
   const isOutletLocked = Boolean(lockedOutlet);
   const propSelectedOutlet = lockedOutlet || rawPropSelectedOutlet;
@@ -123,9 +152,17 @@ export const PattyCashExpenseModule: React.FC<Props> = ({
     ? (lockedOutlet as string)
     : isRegionalView 
       ? (propSelectedOutlet || 'ALL')
-      : (propSelectedOutlet || 'SH THE BARN');
+      : (propSelectedOutlet || activeOutletsList[0] || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
+
+  useEffect(() => {
+    if (lockedOutlet) {
+      setActiveOutlet(lockedOutlet);
+    } else if (isRegionalView && activeOutlet !== 'ALL' && (isOutletInactive(activeOutlet) || (selectedArea && selectedArea !== 'ALL' && getAreaForOutlet(activeOutlet) !== selectedArea))) {
+      setActiveOutlet('ALL');
+    }
+  }, [lockedOutlet, isRegionalView, activeOutlet, outletConfigVersion, selectedArea]);
   const [moduleTab, setModuleTab] = useState<'REGIONAL_RECAP' | 'INPUT' | 'MATRIX' | 'FULL_DATE'>(
     isRegionalView ? 'REGIONAL_RECAP' : 'INPUT'
   );
@@ -466,40 +503,23 @@ export const PattyCashExpenseModule: React.FC<Props> = ({
       }
     }
     if (allMonthlyData) {
-      let outData = allMonthlyData[outletName];
-      if (!outData) {
-        const found = Object.keys(allMonthlyData).find(
-          k => k.toLowerCase() === outletName.toLowerCase() ||
-               k.replace(/^SH\s+/i, '').toLowerCase() === outletName.replace(/^SH\s+/i, '').toLowerCase()
-        );
-        if (found) outData = allMonthlyData[found];
-      }
-
+      const outData = findOutletData(allMonthlyData, outletName);
       if (outData) {
-        const mKey = String(mIdx);
-        const mData = outData[mKey] || outData[mIdx] || outData.monthlyData?.[mKey] || outData.monthlyData?.[mIdx];
-        if (mData) {
+        const mData = getStrictOutletMonthData(outData, mIdx, yNum);
+        if (mData && Object.keys(mData).length > 0) {
           return {
             ...INITIAL_STATE,
-            ...outData,
             ...mData,
             outlet: outletName,
-            dailyNonCommodityLedger: mData.dailyNonCommodityLedger || outData.dailyNonCommodityLedger || {},
-            dailyCommodityLedger: mData.dailyCommodityLedger || outData.dailyCommodityLedger || {},
-            dailyMaintenanceLedger: mData.dailyMaintenanceLedger || outData.dailyMaintenanceLedger || {},
-            dailyAssetLedger: mData.dailyAssetLedger || outData.dailyAssetLedger || {},
-            dailyCasualLedger: mData.dailyCasualLedger || outData.dailyCasualLedger || {},
-            dailyAtkLedger: mData.dailyAtkLedger || outData.dailyAtkLedger || {},
-            dailyCashLedger: mData.dailyCashLedger || outData.dailyCashLedger || {},
-            expenses: mData.expenses || outData.expenses || {},
-            sales: mData.sales || outData.sales || INITIAL_STATE.sales,
-          };
-        }
-        if (outData.expenses || outData.dailyCommodityLedger || outData.dailyNonCommodityLedger) {
-          return {
-            ...INITIAL_STATE,
-            ...outData,
-            outlet: outletName
+            dailyNonCommodityLedger: mData.dailyNonCommodityLedger || {},
+            dailyCommodityLedger: mData.dailyCommodityLedger || {},
+            dailyMaintenanceLedger: mData.dailyMaintenanceLedger || {},
+            dailyAssetLedger: mData.dailyAssetLedger || {},
+            dailyCasualLedger: mData.dailyCasualLedger || {},
+            dailyAtkLedger: mData.dailyAtkLedger || {},
+            dailyCashLedger: mData.dailyCashLedger || {},
+            expenses: mData.expenses || {},
+            sales: mData.sales || INITIAL_STATE.sales,
           };
         }
       }
@@ -507,7 +527,7 @@ export const PattyCashExpenseModule: React.FC<Props> = ({
         return allMonthlyData[String(mIdx)];
       }
     }
-    if (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet && mIdx === currentMonthIdx && data) {
+    if (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet && mIdx === currentMonthIdx && yNum === currentYear && data) {
       return data;
     }
     return {
@@ -527,11 +547,11 @@ export const PattyCashExpenseModule: React.FC<Props> = ({
 
   // Aggregation of Patty Cash Data
   const targetOutlets = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet as Outlet];
+    if (lockedOutlet) return isOutletInactive(lockedOutlet) ? [] : [lockedOutlet as Outlet];
     return isRegionalView
-      ? (activeOutlet === 'ALL' || !activeOutlet ? OUTLETS : [activeOutlet as Outlet])
+      ? (activeOutlet === 'ALL' || !activeOutlet ? (activeOutletsList as Outlet[]) : [activeOutlet as Outlet])
       : [activeOutlet as Outlet];
-  }, [lockedOutlet, isRegionalView, activeOutlet]);
+  }, [lockedOutlet, isRegionalView, activeOutlet, activeOutletsList]);
 
   const {
     categorySummaries,
@@ -1296,7 +1316,7 @@ Leader In Charge : ${prLeader || ''}
       matrixSheet.addRow([`Periode: ${monthName} ${selectedYear}`]);
       matrixSheet.addRow([]);
 
-      const pivotCols = lockedOutlet ? [lockedOutlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet]);
+      const pivotCols = lockedOutlet ? [lockedOutlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? activeOutletsList : [activeOutlet]);
       matrixSheet.addRow(['No', 'Nama Item', 'Kategori', 'Total Qty', 'Harga Rata-rata (Rp)', 'Min Harga (Rp)', 'Max Harga (Rp)', 'Total Belanja (Rp)', '% Share', ...pivotCols.map(o => `Spend ${o}`)]);
 
       filteredMatrixItems.forEach((it, idx) => {
@@ -1646,7 +1666,7 @@ Leader In Charge : ${prLeader || ''}
           >
             Semua Outlet (Regional)
           </button>
-          {OUTLETS.map(outlet => (
+          {activeOutletsList.map(outlet => (
             <button
               key={outlet}
               onClick={() => setActiveOutlet(outlet)}
@@ -2461,7 +2481,7 @@ Leader In Charge : ${prLeader || ''}
           /* OUTLET PIVOT VIEW */
           <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/80">
             {(() => {
-              const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet]);
+              const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? (activeOutletsList as Outlet[]) : [activeOutlet as Outlet]);
               return (
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>

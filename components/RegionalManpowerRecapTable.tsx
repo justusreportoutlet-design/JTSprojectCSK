@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, OutletManpowerData } from '../types';
-import { OUTLETS, REGIONAL_AREAS, getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas } from '../constants';
+import { getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, isOutletInactive } from '../constants';
 import { createDefaultManpowerData, calculateManpowerSummary, extractOutletManpowerMap, resolveOutletManpowerData } from '../lib/manpowerUtils';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -38,6 +38,17 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [divisionFilter, setDivisionFilter] = useState<'ALL' | 'SERVICE' | 'BAR' | 'KITCHEN'>('ALL');
   const [selectedOutletForSlotsModal, setSelectedOutletForSlotsModal] = useState<{ outlet: string; data: OutletManpowerData } | null>(null);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  React.useEffect(() => {
+    const handleConfigChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleConfigChange);
+    window.addEventListener('appOutletDeleted', handleConfigChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleConfigChange);
+      window.removeEventListener('appOutletDeleted', handleConfigChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (!lockedOutlet && selectedArea) setActiveAreaFilter(selectedArea);
@@ -46,21 +57,27 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
 
+  const activeAreaMap = useMemo(() => {
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+    return getActiveRegionalAreas(activeNames);
+  }, [outletConfigVersion, allOutletsData]);
+
   // Target Outlets
   const targetOutlets = useMemo(() => {
     if (lockedOutlet) {
-      return [lockedOutlet];
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
     }
-    const activeNames = getActiveOutletNames();
-    const activeAreas = getActiveRegionalAreas(activeNames);
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
     let list = [...activeNames];
     if (selectedOutlet && selectedOutlet !== 'ALL') {
       list = list.filter(o => o === selectedOutlet);
-    } else if (activeAreaFilter !== 'ALL' && activeAreas[activeAreaFilter]) {
-      list = activeAreas[activeAreaFilter];
+    } else if (activeAreaFilter !== 'ALL' && activeAreaMap[activeAreaFilter]) {
+      list = activeAreaMap[activeAreaFilter];
+    } else if (activeAreaFilter !== 'ALL') {
+      list = list.filter(o => getAreaForOutlet(o) === activeAreaFilter);
     }
     return list;
-  }, [selectedOutlet, activeAreaFilter, lockedOutlet]);
+  }, [selectedOutlet, activeAreaFilter, activeAreaMap, lockedOutlet, outletConfigVersion, allOutletsData]);
 
   // Aggregate Manpower Data for all outlets
   const outletManpowerList = useMemo(() => {
@@ -90,15 +107,15 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
     if (lockedOutlet) {
       return [{ areaName: getAreaForOutlet(lockedOutlet) || 'JAKARTA', rows: outletManpowerList }];
     }
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
-    if (activeAreaFilter !== 'ALL' && REGIONAL_AREAS[activeAreaFilter]) {
-      return [{ areaName: activeAreaFilter, rows: outletManpowerList.filter(r => r.area === activeAreaFilter) }];
+    const areaNames = Object.keys(activeAreaMap);
+    if (activeAreaFilter !== 'ALL') {
+      return [{ areaName: activeAreaFilter, rows: outletManpowerList.filter(r => r.area === activeAreaFilter) }].filter(g => g.rows.length > 0);
     }
-    return areas.map(a => ({
+    return areaNames.map(a => ({
       areaName: a,
       rows: outletManpowerList.filter(r => r.area === a)
     })).filter(g => g.rows.length > 0);
-  }, [outletManpowerList, activeAreaFilter, lockedOutlet]);
+  }, [outletManpowerList, activeAreaFilter, activeAreaMap, lockedOutlet]);
 
   // Regional Totals
   const regionalSummary = useMemo(() => {
@@ -348,9 +365,9 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
                 className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-emerald-500"
               >
                 <option value="ALL">🌐 SEMUA AREA</option>
-                <option value="JAKARTA">📍 JAKARTA</option>
-                <option value="TANGGERANG">📍 TANGGERANG</option>
-                <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+                {Object.keys(activeAreaMap).map(area => (
+                  <option key={area} value={area}>📍 {area}</option>
+                ))}
               </select>
             </div>
           ) : (

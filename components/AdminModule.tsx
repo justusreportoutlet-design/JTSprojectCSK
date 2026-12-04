@@ -4,7 +4,7 @@ import { AppState, Staff, GSIRow, StaffStatus, Division, Outlet, User, PromoSett
 import { sortStaff, calculateLeaveEntitlement } from '../lib/staffUtils';
 import { getMergedLeaveRecords } from '../lib/scheduleUtils';
 import { toLocalDateStr } from '../lib/dateUtils';
-import { INITIAL_GSI_STRUCTURE, DIVISIONS, OUTLETS, ROLES_BY_DIVISION, MONTH_NAMES, QA_PASSING_TIERS, getQaScoreTier, QA_SERVICE_SUBJECTS, QA_KITCHEN_SUBJECTS, QA_BAR_SUBJECTS, calcQAScore } from '../constants';
+import { INITIAL_GSI_STRUCTURE, DIVISIONS, ROLES_BY_DIVISION, MONTH_NAMES, QA_PASSING_TIERS, getQaScoreTier, QA_SERVICE_SUBJECTS, QA_KITCHEN_SUBJECTS, QA_BAR_SUBJECTS, calcQAScore, getActiveOutletNames, isDateInPeriod } from '../constants';
 import { pushNotification } from '../services/cloudService';
 import { safeWindow } from '../lib/safeStorage';
 import { doc, getDoc, updateDoc, setDoc } from 'firebase/firestore';
@@ -12,7 +12,7 @@ import { db } from '../firebase';
 
 interface Props {
   data: AppState;
-  onUpdate: (path: any, newValue?: any) => void;
+  onUpdate: (path: any, newValue?: any, priority?: boolean) => void;
   onRestore?: (fullData: any) => void;
   filters: { month: string; year?: string; startDate: string; endDate: string };
   onFilterChange: (filters: any) => void;
@@ -207,6 +207,21 @@ const AdminModule: React.FC<Props> = ({ data, onUpdate, onRestore, filters, onFi
     INITIAL_GSI_STRUCTURE.map(item => ({...item, excellent: 0, good: 0, average: 0, poor: 0, abstain: 0}))
   );
 
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+  useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  const activeOutlets = useMemo(() => {
+    return getActiveOutletNames().filter(o => !(allMonthlyData as any)?.[o]?.isDeleted);
+  }, [outletConfigVersion, allMonthlyData]);
+
   const months = ["Januari", "Februari", "Maret", "April", "Mei", "Juni", "Juli", "Agustus", "September", "Oktober", "November", "Desember"];
   const currentYear = parseInt(filters.year || new Date().getFullYear().toString());
   const selectedMonthIdx = parseInt(filters.month);
@@ -215,6 +230,24 @@ const AdminModule: React.FC<Props> = ({ data, onUpdate, onRestore, filters, onFi
     // Correctly calculate days in month for the specific year
     return new Date(currentYear, selectedMonthIdx + 1, 0).getDate();
   }, [selectedMonthIdx, currentYear]);
+
+  useEffect(() => {
+    const fallbackPeriodDate = filters.startDate && isDateInPeriod(filters.startDate, currentYear, selectedMonthIdx)
+      ? filters.startDate
+      : `${currentYear}-${String(selectedMonthIdx + 1).padStart(2, '0')}-01`;
+
+    if (!isDateInPeriod(gsiDate, currentYear, selectedMonthIdx)) {
+      setGsiDate(fallbackPeriodDate);
+      setIsEditingGSI(false);
+      setLastCheckDate(null);
+      setLocalInput(INITIAL_GSI_STRUCTURE.map(item => ({ ...item, excellent: 0, good: 0, average: 0, poor: 0, abstain: 0 })));
+    }
+    if (!isDateInPeriod(googleReviewDate, currentYear, selectedMonthIdx)) {
+      setGoogleReviewDate(fallbackPeriodDate);
+      setIsEditingGoogleReview(false);
+      setGoogleReviewInput({ stars1: 0, stars2: 0, stars3: 0, stars4: 0, stars5: 0 });
+    }
+  }, [currentYear, selectedMonthIdx, filters.startDate, gsiDate, googleReviewDate]);
 
   const handleGSIInputChange = (id: string, field: keyof GSIRow, val: string) => {
     const num = parseInt(val) || 0;
@@ -392,7 +425,7 @@ const AdminModule: React.FC<Props> = ({ data, onUpdate, onRestore, filters, onFi
   // Auto-populate GSI inputs when date changes if data already exists
   useEffect(() => {
     if (activeTab === 'GSI' && gsiDate !== lastCheckDate) {
-      const existing = data.dailyGSI?.[gsiDate];
+      const existing = isDateInPeriod(gsiDate, currentYear, selectedMonthIdx) ? data.dailyGSI?.[gsiDate] : undefined;
       if (existing) {
         setLocalInput(existing.map(row => ({
           ...row,
@@ -409,7 +442,7 @@ const AdminModule: React.FC<Props> = ({ data, onUpdate, onRestore, filters, onFi
       }
       setLastCheckDate(gsiDate);
     }
-  }, [gsiDate, activeTab, data.dailyGSI, lastCheckDate]);
+  }, [gsiDate, activeTab, data.dailyGSI, lastCheckDate, currentYear, selectedMonthIdx]);
   const [localOvertimeBudgets, setLocalOvertimeBudgets] = useState<Record<string, number>>(data.overtimeBudgets || {
     SERVICE: 0,
     BAR: 0,
@@ -783,8 +816,11 @@ const AdminModule: React.FC<Props> = ({ data, onUpdate, onRestore, filters, onFi
 
   // Helper untuk melihat total yang sudah tersimpan di tanggal terpilih (View Only)
   const storedTotalForDate = useMemo(() => {
+    if (!isDateInPeriod(gsiDate, currentYear, selectedMonthIdx)) {
+      return INITIAL_GSI_STRUCTURE;
+    }
     return data.dailyGSI?.[gsiDate] || INITIAL_GSI_STRUCTURE;
-  }, [data.dailyGSI, gsiDate]);
+  }, [data.dailyGSI, gsiDate, currentYear, selectedMonthIdx]);
 
   // =========================================================================
   // QA (QUALITY ASSURANCE) 3-MONTH EVALUATION & CURRENT MONTH INPUT STATES
@@ -2469,7 +2505,7 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
               onChange={(e) => setStaffFilterOutlet(e.target.value as Outlet | 'ALL')}
             >
               <option value="ALL">ALL OUTLETS</option>
-              {OUTLETS.map(o => <option key={o} value={o}>{o}</option>)}
+              {activeOutlets.map(o => <option key={o} value={o}>{o}</option>)}
             </select>
           </div>
         </div>
@@ -2995,7 +3031,7 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
                           onChange={e => setMutationOutlet(e.target.value as Outlet)}
                         >
                           <option value="">-- Pilih Outlet Tujuan --</option>
-                          {OUTLETS.filter(o => o !== data.staffList.find(s => s.id === selectedStaffForStatus)?.outlet).map(o => <option key={o} value={o}>{o}</option>)}
+                          {activeOutlets.filter(o => o !== data.staffList.find(s => s.id === selectedStaffForStatus)?.outlet).map(o => <option key={o} value={o}>{o}</option>)}
                         </select>
                       </div>
                       <div className="space-y-2">
@@ -3696,7 +3732,13 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
   );
 
   const renderGoogleReviewTab = () => {
-    const dailyData = data.dailyGoogleReview?.[googleReviewDate] || {
+    const periodDailyGoogleReviews = Object.entries(data.dailyGoogleReview || {}).filter(([dateStr]) =>
+      isDateInPeriod(dateStr, currentYear, selectedMonthIdx)
+    );
+    const activePeriodGoogleReviewDate = isDateInPeriod(googleReviewDate, currentYear, selectedMonthIdx)
+      ? googleReviewDate
+      : `${currentYear}-${String(selectedMonthIdx + 1).padStart(2, '0')}-01`;
+    const dailyData = (isDateInPeriod(activePeriodGoogleReviewDate, currentYear, selectedMonthIdx) ? data.dailyGoogleReview?.[activePeriodGoogleReviewDate] : undefined) || {
       stars1: 0, stars2: 0, stars3: 0, stars4: 0, stars5: 0, totalReview: 0, currentRating: 0, targetRating: data.googleReview.targetRating
     };
 
@@ -3751,13 +3793,14 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
       }, 400);
     };
 
-    // -- ADAPTIVE CUMULATIVE LOGIC (EXCLUDING BASELINE) --
+    // -- ADAPTIVE CUMULATIVE LOGIC (EXCLUDING BASELINE, SCOPED TO SELECTED YEAR) --
     let prevMonthsStars = { s1: 0, s2: 0, s3: 0, s4: 0, s5: 0 };
     if (allMonthlyData) {
       for (let m = 0; m < selectedMonthIdx; m++) {
         const mData = allMonthlyData[m.toString()];
         if (mData && mData.dailyGoogleReview) {
-          Object.values(mData.dailyGoogleReview).forEach((day: any) => {
+          Object.entries(mData.dailyGoogleReview).forEach(([dStr, day]: [string, any]) => {
+            if (!isDateInPeriod(dStr, currentYear, m)) return;
             prevMonthsStars.s1 += (day.stars1 || 0);
             prevMonthsStars.s2 += (day.stars2 || 0);
             prevMonthsStars.s3 += (day.stars3 || 0);
@@ -3768,8 +3811,8 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
       }
     }
 
-    // Calculate total including current daily sum (FOR THIS SELECTED MONTH)
-    const currentDailySum: any = Object.values(data.dailyGoogleReview || {}).reduce((acc: any, day: any) => ({
+    // Calculate total including current daily sum (FOR THIS SELECTED MONTH & YEAR ONLY)
+    const currentDailySum: any = periodDailyGoogleReviews.reduce((acc: any, [, day]: [string, any]) => ({
       s1: (acc.s1 || 0) + (day.stars1 || 0),
       s2: (acc.s2 || 0) + (day.stars2 || 0),
       s3: (acc.s3 || 0) + (day.stars3 || 0),
@@ -3912,7 +3955,7 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
                 <td className="p-4 font-black text-white uppercase text-[10px]">
                   <div className="flex items-center justify-between">
                     <span>Daily Summary (Existing)</span>
-                    {(data.dailyGoogleReview?.[googleReviewDate] !== undefined) && !isEditingGoogleReview && (
+                    {(isDateInPeriod(googleReviewDate, currentYear, selectedMonthIdx) && data.dailyGoogleReview?.[googleReviewDate] !== undefined) && !isEditingGoogleReview && (
                       <button 
                         onClick={() => {
                           setGoogleReviewInput({
@@ -3973,11 +4016,11 @@ _Dibuat otomatis dari Sistem Admin Panel QA Audit_`;
             <h4 className="text-sm font-black text-white uppercase tracking-widest flex items-center gap-3">
               <i className="fas fa-history text-slate-500"></i> Entry History
             </h4>
-            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{Object.keys(data.dailyGoogleReview || {}).length} Entries Found</span>
+            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-widest">{periodDailyGoogleReviews.length} Entries Found</span>
           </div>
           
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-4">
-            {Object.entries(data.dailyGoogleReview || {})
+            {periodDailyGoogleReviews
               .sort((a, b) => b[0].localeCompare(a[0]))
               .slice(0, 12)
               .map(([date, entry]: [string, any]) => (

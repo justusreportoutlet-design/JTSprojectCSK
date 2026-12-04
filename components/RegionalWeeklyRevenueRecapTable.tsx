@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { OUTLETS, REGIONAL_AREAS, getAreaForOutlet, getActiveOutletNames } from '../constants';
+import { getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, isOutletInactive, getStrictOutletMonthData, matchDayInPeriod } from '../constants';
 import { RegionalRevenueContributionTable } from './RegionalRevenueContributionTable';
 import { RegionalWeekdayWeekendRevenueTable } from './RegionalWeekdayWeekendRevenueTable';
 
@@ -71,6 +71,17 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
   const [activeOutlet, setActiveOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [viewMode, setViewMode] = useState<'FULL_MATRIX' | 'CONTRIBUTION_TABLE' | 'WEEKDAY_WEEKEND_AVG' | 'WEEK_CARDS' | 'OUTLET_MATRIX'>('FULL_MATRIX');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     setActiveArea(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
@@ -92,20 +103,24 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
+  const activeAreasMap = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
 
   const activeOutletsList = useMemo(() => {
     const fromConfig = getActiveOutletNames();
     const fromData = Object.keys(allOutletsData || {});
     const combined = Array.from(new Set([...fromConfig, ...fromData]));
     return combined.filter(name => {
+      if (isOutletInactive(name)) return false;
       const d = allOutletsData?.[name];
       return !d || !d.isDeleted;
     });
-  }, [allOutletsData]);
+  }, [allOutletsData, outletConfigVersion]);
 
   // List of outlets filtered by area & search
   const filteredOutlets = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet];
+    if (lockedOutlet) {
+      return (isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted) ? [] : [lockedOutlet];
+    }
     let list = activeOutletsList;
     if (activeArea !== 'ALL') {
       list = list.filter(o => getAreaForOutlet(o) === activeArea);
@@ -118,14 +133,14 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
       list = list.filter(o => o.toLowerCase().includes(q));
     }
     return list;
-  }, [lockedOutlet, activeArea, activeOutlet, searchTerm, activeOutletsList]);
+  }, [lockedOutlet, activeArea, activeOutlet, searchTerm, activeOutletsList, allOutletsData]);
 
   // Compute daily data for the selected scope of outlets
   const dailyDataList = useMemo<DayWeeklyData[]>(() => {
     const targetOutlets = lockedOutlet
-      ? [lockedOutlet]
+      ? ((isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted) ? [] : [lockedOutlet])
       : (activeOutlet !== 'ALL'
-        ? [activeOutlet]
+        ? (isOutletInactive(activeOutlet) ? [] : [activeOutlet])
         : (activeArea !== 'ALL' ? activeOutletsList.filter(o => getAreaForOutlet(o) === activeArea) : activeOutletsList));
 
     // 1. Calculate each outlet's MTD actual Lunch and Dinner to derive its own MTD contribution percentage
@@ -133,16 +148,28 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
 
     targetOutlets.forEach(outletName => {
       const outletMonths = allOutletsData?.[outletName] || allOutletsData?.[outletName.trim()] || Object.entries(allOutletsData || {}).find(([k]) => k.trim().toUpperCase() === outletName.trim().toUpperCase())?.[1] || {};
-      const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || outletMonths.monthlyData?.[String(selectedMonth)] || outletMonths.monthlyData?.[selectedMonth] || {};
-      const sales = mData.sales || outletMonths.sales || mData || {};
-      const dailyRec = sales.dailyRecording || mData.dailyRecording || outletMonths.dailyRecording || outletMonths.dailySales || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
+      const rootSales = outletMonths.sales || {};
+      const sales = mData.sales || {};
+      const dailyRec = {
+        ...(outletMonths.dailyRecording || {}),
+        ...(rootSales.dailyRecording || {}),
+        ...(mData.dailyRecording || {}),
+        ...(sales.dailyRecording || {})
+      };
 
       let oLunch = 0;
       let oDinner = 0;
 
       for (let d = 1; d <= daysInMonth; d++) {
         const dateStr = `${monthKey}-${String(d).padStart(2, '0')}`;
-        const entry = dailyRec[dateStr] || dailyRec[String(d)] || {};
+        let entry = dailyRec[dateStr];
+        if (!entry) {
+          for (const [k, v] of Object.entries(dailyRec)) {
+            if (matchDayInPeriod(k, d, selectedYear, selectedMonth)) { entry = v; break; }
+          }
+        }
+        entry = entry || {};
         let l = Number(entry.lunchRevenue) || Number(entry.revenueLunch) || Number(entry.lunchActual) || Number(entry.lunchRev) || 0;
         let dn = Number(entry.dinnerRevenue) || Number(entry.revenueDinner) || Number(entry.dinnerActual) || Number(entry.dinnerRev) || 0;
         const tot = Number(entry.revenue) || Number(entry.totalRevenue) || Number(entry.actual) || 0;
@@ -185,26 +212,41 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
 
       targetOutlets.forEach(outletName => {
         const outletMonths = allOutletsData?.[outletName] || allOutletsData?.[outletName.trim()] || Object.entries(allOutletsData || {}).find(([k]) => k.trim().toUpperCase() === outletName.trim().toUpperCase())?.[1] || {};
-        const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || outletMonths.monthlyData?.[String(selectedMonth)] || outletMonths.monthlyData?.[selectedMonth] || {};
-        const sales = mData.sales || outletMonths.sales || mData || {};
-        const dailyRec = sales.dailyRecording || mData.dailyRecording || outletMonths.dailyRecording || outletMonths.dailySales || {};
-        const entry = dailyRec[dateStr] || dailyRec[String(d)] || {};
+        const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
+        const rootSales = outletMonths.sales || {};
+        const sales = mData.sales || {};
+        const dailyRec = {
+          ...(outletMonths.dailyRecording || {}),
+          ...(rootSales.dailyRecording || {}),
+          ...(mData.dailyRecording || {}),
+          ...(sales.dailyRecording || {})
+        };
+        let entry = dailyRec[dateStr];
+        if (!entry) {
+          for (const [k, v] of Object.entries(dailyRec)) {
+            if (matchDayInPeriod(k, d, selectedYear, selectedMonth)) { entry = v; break; }
+          }
+        }
+        entry = entry || {};
 
-        // 1. Target Harian
+        // 1. Target Harian (strict date lookup)
         let outletTarget = 0;
         if (entry.target !== undefined && Number(entry.target) > 0) {
           outletTarget = Number(entry.target);
         } else if (mData.dailyTargets?.[dateStr] !== undefined) {
           outletTarget = Number(mData.dailyTargets[dateStr]) || 0;
-        } else if (mData.dailyTargets?.[String(d)] !== undefined) {
-          outletTarget = Number(mData.dailyTargets[String(d)]) || 0;
         } else if (sales.dailyTargets?.[dateStr] !== undefined) {
           outletTarget = Number(sales.dailyTargets[dateStr]) || 0;
-        } else if (sales.dailyTargets?.[String(d)] !== undefined) {
-          outletTarget = Number(sales.dailyTargets[String(d)]) || 0;
+        } else if (rootSales.dailyTargets?.[dateStr] !== undefined) {
+          outletTarget = Number(rootSales.dailyTargets[dateStr]) || 0;
         } else {
-          const budget = (sales.monthlyBudgets || {})[monthKey] || sales.budgetRevenue || (sales.monthlyBudgets || {})[String(selectedMonth)] || 0;
-          outletTarget = budget > 0 ? Math.round(budget / daysInMonth) : 0;
+          const budget =
+            sales.monthlyBudgets?.[monthKey] ??
+            rootSales.monthlyBudgets?.[monthKey] ??
+            sales.budgetRevenue ??
+            mData.budgetRevenue ??
+            0;
+          outletTarget = budget > 0 ? Math.round(Number(budget) / daysInMonth) : 0;
         }
 
         dayTargetSum += outletTarget;
@@ -347,9 +389,15 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
     return filteredOutlets.map(outletName => {
       const area = getAreaForOutlet(outletName);
       const outletMonths = allOutletsData?.[outletName] || allOutletsData?.[outletName.trim()] || Object.entries(allOutletsData || {}).find(([k]) => k.trim().toUpperCase() === outletName.trim().toUpperCase())?.[1] || {};
-      const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || outletMonths.monthlyData?.[String(selectedMonth)] || outletMonths.monthlyData?.[selectedMonth] || {};
-      const sales = mData.sales || outletMonths.sales || mData || {};
-      const dailyRec = sales.dailyRecording || mData.dailyRecording || outletMonths.dailyRecording || outletMonths.dailySales || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
+      const rootSales = outletMonths.sales || {};
+      const sales = mData.sales || {};
+      const dailyRec = {
+        ...(outletMonths.dailyRecording || {}),
+        ...(rootSales.dailyRecording || {}),
+        ...(mData.dailyRecording || {}),
+        ...(sales.dailyRecording || {})
+      };
 
       let totalTarget = 0;
       let totalLunch = 0;
@@ -358,20 +406,31 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
 
       for (let d = 1; d <= daysInMonth; d++) {
         const dateStr = `${monthKey}-${String(d).padStart(2, '0')}`;
-        const entry = dailyRec[dateStr] || dailyRec[String(d)] || {};
+        let entry = dailyRec[dateStr];
+        if (!entry) {
+          for (const [k, v] of Object.entries(dailyRec)) {
+            if (matchDayInPeriod(k, d, selectedYear, selectedMonth)) { entry = v; break; }
+          }
+        }
+        entry = entry || {};
 
         let outletTarget = 0;
         if (entry.target !== undefined && Number(entry.target) > 0) {
           outletTarget = Number(entry.target);
         } else if (mData.dailyTargets?.[dateStr] !== undefined) {
           outletTarget = Number(mData.dailyTargets[dateStr]) || 0;
-        } else if (mData.dailyTargets?.[String(d)] !== undefined) {
-          outletTarget = Number(mData.dailyTargets[String(d)]) || 0;
         } else if (sales.dailyTargets?.[dateStr] !== undefined) {
           outletTarget = Number(sales.dailyTargets[dateStr]) || 0;
+        } else if (rootSales.dailyTargets?.[dateStr] !== undefined) {
+          outletTarget = Number(rootSales.dailyTargets[dateStr]) || 0;
         } else {
-          const budget = (sales.monthlyBudgets || {})[monthKey] || sales.budgetRevenue || (sales.monthlyBudgets || {})[String(selectedMonth)] || 0;
-          outletTarget = budget > 0 ? Math.round(budget / daysInMonth) : 0;
+          const budget =
+            sales.monthlyBudgets?.[monthKey] ??
+            rootSales.monthlyBudgets?.[monthKey] ??
+            sales.budgetRevenue ??
+            mData.budgetRevenue ??
+            0;
+          outletTarget = budget > 0 ? Math.round(Number(budget) / daysInMonth) : 0;
         }
         totalTarget += outletTarget;
 
@@ -609,7 +668,7 @@ export const RegionalWeeklyRevenueRecapTable: React.FC<Props> = ({
               <div className="flex items-center gap-2">
                 <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Area:</span>
                 <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1">
-                  {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+                  {['ALL', ...Object.keys(activeAreasMap)].map(area => (
                     <button
                       key={area}
                       type="button"

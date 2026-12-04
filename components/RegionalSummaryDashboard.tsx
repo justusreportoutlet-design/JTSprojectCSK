@@ -3,15 +3,20 @@ import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import { AppState, Outlet, OutletConfig } from '../types';
 import { 
-  OUTLETS, 
-  REGIONAL_AREAS, 
   getAreaForOutlet, 
   getQaScoreTier, 
   getActiveOutletNames, 
   getActiveRegionalAreas, 
   getActiveOutletConfigs,
   findOutletData,
-  getOutletMonthData,
+  getStrictOutletMonthData,
+  isOutletInactive,
+  isDateInPeriod,
+  parseStrictDateParts,
+  calcQAScore,
+  QA_KITCHEN_SUBJECTS,
+  QA_BAR_SUBJECTS,
+  QA_SERVICE_SUBJECTS,
   extractAllGSIEntries
 } from '../constants';
 import { createDefaultManpowerData, calculateManpowerSummary, extractOutletManpowerMap, resolveOutletManpowerData } from '../lib/manpowerUtils';
@@ -54,6 +59,7 @@ import {
 } from 'recharts';
 
 export type SummaryReportViewType = 
+  | 'ALL'
   | 'OVERVIEW'
   | 'DAILY_REVENUE'
   | 'REVENUE_CONTRIBUTION'
@@ -73,8 +79,10 @@ export type SummaryReportViewType =
   | 'CITY_LEDGER'
   | 'SATISFACTION'
   | 'COMPLIMENTARY'
+  | 'GSI_RECAP'
   | 'GSI_REGIONAL'
   | 'BANKING_PROMO_REGIONAL'
+  | 'GOOGLE_REVIEW_RECAP'
   | 'GOOGLE_REVIEW_REGIONAL'
   | 'REKAPAN_REPORT'
   | 'SUMMARY_TABLE'
@@ -103,12 +111,12 @@ const MONTH_NAMES = [
 
 const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'Mei', 'Jun', 'Jul', 'Ags', 'Sep', 'Okt', 'Nov', 'Des'];
 
-// Helper to sum ledger records for a given month prefix (YYYY-MM)
-const sumLedger = (records: any, filterMonthPrefix: string) => {
+// Helper to sum ledger records strictly for a given year & monthIdx
+const sumLedger = (records: any, year: number, monthIdx: number) => {
   if (!records || typeof records !== 'object') return 0;
   let total = 0;
   Object.entries(records).forEach(([dateStr, list]: [string, any]) => {
-    if (dateStr.startsWith(filterMonthPrefix)) {
+    if (isDateInPeriod(dateStr, year, monthIdx)) {
       if (Array.isArray(list)) {
         list.forEach((item: any) => {
           if (item && item.price) {
@@ -150,7 +158,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
   const selectedMonth = safeSelectedMonth;
   const selectedYear = safeSelectedYear;
 
-  const [activeViewMode, setActiveViewMode] = useState<SummaryReportViewType>('OVERVIEW');
+  const [activeViewMode, setActiveViewMode] = useState<SummaryReportViewType>('ALL');
   const [chartMetric, setChartMetric] = useState<'REVENUE' | 'BELANJA' | 'FORECAST'>('REVENUE');
   const [reportYear, setReportYear] = useState<number>(safeSelectedYear);
 
@@ -185,17 +193,17 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
   // Determine target outlets based on area / outlet filter
   const targetOutlets = useMemo(() => {
     if (lockedOutlet) {
-      return [lockedOutlet];
+      return isOutletInactive(lockedOutlet, activeOutletConfigs) || data?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
     }
     if (selectedOutlet && selectedOutlet !== 'ALL') {
-      return [selectedOutlet];
+      return isOutletInactive(selectedOutlet, activeOutletConfigs) || data?.[selectedOutlet]?.isDeleted ? [] : [selectedOutlet];
     }
     if (selectedArea && selectedArea !== 'ALL') {
       const areaList = activeRegionalAreas[selectedArea] || [];
       return areaList.filter(o => activeNames.includes(o));
     }
     return activeNames;
-  }, [lockedOutlet, selectedOutlet, selectedArea, activeNames, activeRegionalAreas]);
+  }, [lockedOutlet, selectedOutlet, selectedArea, activeNames, activeRegionalAreas, activeOutletConfigs, data]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const daysInMonth = useMemo(() => {
@@ -212,11 +220,11 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
   const outletDataList = useMemo(() => {
     return targetOutlets.map((outletName, idx) => {
       const outletMonths = findOutletData(data, outletName) || {};
-      const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
       
       // A. Revenue & Budget
-      const sales = mData.sales || outletMonths.sales || { dailyRecording: {} };
-      const budget = (sales.monthlyBudgets || {})[monthKey] || sales.budgetRevenue || 0;
+      const sales = mData.sales || { dailyRecording: {} };
+      const budget = mData.sales?.monthlyBudgets?.[monthKey] || outletMonths.sales?.monthlyBudgets?.[monthKey] || mData.sales?.budgetRevenue || (outletMonths.sales?.periodKey === monthKey ? outletMonths.sales?.budgetRevenue : 0) || 0;
       const combinedDailyRecording = {
         ...(outletMonths.dailyRecording || {}),
         ...((outletMonths.sales && outletMonths.sales.dailyRecording) || {}),
@@ -226,19 +234,24 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       
       let mtdRevenue = 0;
       let recordedDays = 0;
+      let hasOtherPeriodEntries = false;
       if (combinedDailyRecording) {
         Object.entries(combinedDailyRecording).forEach(([dateStr, d]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          const parts = parseStrictDateParts(dateStr);
+          if (!parts) return;
+          if (parts.year === selectedYear && parts.monthIdx === selectedMonth) {
             const rev = Number(d?.revenue) || 
               ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
             if (rev > 0) {
               mtdRevenue += rev;
               recordedDays++;
             }
+          } else {
+            hasOtherPeriodEntries = true;
           }
         });
       }
-      if (mtdRevenue === 0 && sales.revenue) {
+      if (mtdRevenue === 0 && sales.revenue && (sales.periodKey === monthKey || (!sales.periodKey && !hasOtherPeriodEntries))) {
         mtdRevenue = Number(sales.revenue) || 0;
         recordedDays = Math.min(new Date().getDate(), daysInMonth);
       }
@@ -254,16 +267,16 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       ];
       let totalSupplierBelanja = 0;
       supplierKeys.forEach(k => {
-        totalSupplierBelanja += sumLedger((mData as any)[k], monthKey);
+        totalSupplierBelanja += sumLedger((mData as any)[k] || (outletMonths as any)[k], selectedYear, selectedMonth);
       });
 
       // Cash (Retail Food belanja menggunakan patty cash - Commodity)
       let cashRetailFoodBelanja = 0;
-      cashRetailFoodBelanja += sumLedger((mData as any).dailyCommodityLedger, monthKey);
-      cashRetailFoodBelanja += sumLedger((mData as any).dailyCashLedger, monthKey);
+      cashRetailFoodBelanja += sumLedger((mData as any).dailyCommodityLedger || (outletMonths as any).dailyCommodityLedger, selectedYear, selectedMonth);
+      cashRetailFoodBelanja += sumLedger((mData as any).dailyCashLedger || (outletMonths as any).dailyCashLedger, selectedYear, selectedMonth);
       if (cashRetailFoodBelanja === 0 && mData.expenses) {
         Object.entries(mData.expenses).forEach(([dateStr, exp]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             cashRetailFoodBelanja += (Number(exp?.commodity) || 0) + (Number(exp?.cash) || 0);
           }
         });
@@ -274,30 +287,29 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       let stationaryTotal = 0;
       let marketingTotal = 0;
 
-      if ((mData as any).dailyChemicalLedger) {
-        Object.entries((mData as any).dailyChemicalLedger).forEach(([dateStr, list]: [string, any]) => {
-          if (dateStr.startsWith(monthKey) && Array.isArray(list)) {
-            list.forEach(item => {
-              if (item && item.price) {
-                const qty = Number(item.qty) || 1;
-                const subtotal = Number(item.price) * qty;
-                const cat = String(item.category || '').toUpperCase();
-                if (cat === 'STATIONARY') {
-                  stationaryTotal += subtotal;
-                } else if (cat === 'MARKETING') {
-                  marketingTotal += subtotal;
-                } else {
-                  chemicalTotal += subtotal;
-                }
+      const combinedChemLedger = { ...((outletMonths as any).dailyChemicalLedger || {}), ...((mData as any).dailyChemicalLedger || {}) };
+      Object.entries(combinedChemLedger).forEach(([dateStr, list]: [string, any]) => {
+        if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(list)) {
+          list.forEach(item => {
+            if (item && item.price) {
+              const qty = Number(item.qty) || 1;
+              const subtotal = Number(item.price) * qty;
+              const cat = String(item.category || '').toUpperCase();
+              if (cat === 'STATIONARY') {
+                stationaryTotal += subtotal;
+              } else if (cat === 'MARKETING') {
+                marketingTotal += subtotal;
+              } else {
+                chemicalTotal += subtotal;
               }
-            });
-          }
-        });
-      }
+            }
+          });
+        }
+      });
 
       if (mData.expenses) {
         Object.entries(mData.expenses).forEach(([dateStr, exp]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             if (chemicalTotal === 0) chemicalTotal += Number(exp?.chemical) || 0;
             if (stationaryTotal === 0) stationaryTotal += Number(exp?.stationary) || 0;
             if (marketingTotal === 0) marketingTotal += Number(exp?.marketing) || 0;
@@ -305,12 +317,12 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
         });
       }
 
-      if (stationaryTotal === 0 && (mData as any).dailyAtkLedger) {
-        stationaryTotal += sumLedger((mData as any).dailyAtkLedger, monthKey);
+      if (stationaryTotal === 0) {
+        stationaryTotal += sumLedger((mData as any).dailyAtkLedger || (outletMonths as any).dailyAtkLedger, selectedYear, selectedMonth);
       }
       if (stationaryTotal === 0 && mData.expenses) {
         Object.entries(mData.expenses).forEach(([dateStr, exp]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             stationaryTotal += Number(exp?.atk) || 0;
           }
         });
@@ -320,9 +332,9 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const chemStatMktRatio = mtdRevenue > 0 ? (totalChemStatMkt / mtdRevenue) * 100 : 0;
 
       // C. Belanja Main Store & Main Kitchen (Main Store sudah dikurangi chemical, stationary & marketing)
-      const grossMainStoreBelanja = sumLedger((mData as any).dailyMainStoreLedger, monthKey);
+      const grossMainStoreBelanja = sumLedger((mData as any).dailyMainStoreLedger || (outletMonths as any).dailyMainStoreLedger, selectedYear, selectedMonth);
       const mainStoreBelanja = Math.max(0, grossMainStoreBelanja - totalChemStatMkt);
-      const mainKitchenBelanja = sumLedger((mData as any).dailyMainKitchenLedger, monthKey);
+      const mainKitchenBelanja = sumLedger((mData as any).dailyMainKitchenLedger || (outletMonths as any).dailyMainKitchenLedger, selectedYear, selectedMonth);
       const totalMSMK = mainStoreBelanja + mainKitchenBelanja;
 
       // Total Belanja MTD & Food Cost (Diambil dari Total Belanja pada Fitur Receiving Sheet)
@@ -341,19 +353,28 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const forecastVariance = forecastRevenue - budget;
 
       // E. Compare Last Month
-      const lastMonthData = outletMonths[String(lastMonthIdx)] || outletMonths[lastMonthIdx] || {};
+      const lastMonthData = getStrictOutletMonthData(outletMonths, lastMonthIdx, lastMonthYear) || {};
       const lastMonthSales = lastMonthData.lastMonthSales || lastMonthData.sales || { dailyRecording: {} };
+      const combinedLastMonthDaily = {
+        ...(outletMonths.dailyRecording || {}),
+        ...((outletMonths.sales && outletMonths.sales.dailyRecording) || {}),
+        ...(lastMonthData.dailyRecording || {}),
+        ...(lastMonthSales.dailyRecording || {})
+      };
       let lastMonthRevenue = 0;
-      if (lastMonthSales.dailyRecording) {
-        Object.entries(lastMonthSales.dailyRecording).forEach(([dateStr, d]: [string, any]) => {
-          if (dateStr.startsWith(lastMonthKey)) {
-            const rev = Number(d?.revenue) || 
-              ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
-            lastMonthRevenue += rev;
-          }
-        });
-      }
-      if (lastMonthRevenue === 0 && lastMonthSales.revenue) {
+      let hasLastMonthOtherEntries = false;
+      Object.entries(combinedLastMonthDaily).forEach(([dateStr, d]: [string, any]) => {
+        const parts = parseStrictDateParts(dateStr);
+        if (!parts) return;
+        if (parts.year === lastMonthYear && parts.monthIdx === lastMonthIdx) {
+          const rev = Number(d?.revenue) || 
+            ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
+          lastMonthRevenue += rev;
+        } else {
+          hasLastMonthOtherEntries = true;
+        }
+      });
+      if (lastMonthRevenue === 0 && lastMonthSales.revenue && (lastMonthSales.periodKey === lastMonthKey || (!lastMonthSales.periodKey && !hasLastMonthOtherEntries))) {
         lastMonthRevenue = Number(lastMonthSales.revenue) || 0;
       }
 
@@ -362,25 +383,25 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
 
       // F. Other Ledgers
       // 1. Guest Satisfaction
-      const guestSatisfactionTotal = sumLedger((mData as any).dailyCustomerSat || (mData as any).dailyGuestSatisfaction, monthKey);
+      const guestSatisfactionTotal = sumLedger((mData as any).dailyCustomerSat || (mData as any).dailyGuestSatisfaction || (outletMonths as any).dailyCustomerSat, selectedYear, selectedMonth);
       
       // 2. City Ledger
-      const cityLedgerTotal = sumLedger((mData as any).dailyCityLedger, monthKey);
+      const cityLedgerTotal = sumLedger((mData as any).dailyCityLedger || (outletMonths as any).dailyCityLedger, selectedYear, selectedMonth);
 
       // 3. Complimentary
-      const complimentaryTotal = sumLedger((mData as any).dailyComplimentary, monthKey);
+      const complimentaryTotal = sumLedger((mData as any).dailyComplimentary || (outletMonths as any).dailyComplimentary, selectedYear, selectedMonth);
 
       // 4. OPEX (6 Kategori Khusus: Non Commodity, Commodity, ATK, Maintenance, Asset, Casual)
-      let opexNonCommodity = sumLedger((mData as any).dailyNonCommodityLedger, monthKey);
-      let opexCommodity = sumLedger((mData as any).dailyCommodityLedger, monthKey);
-      let opexAtk = sumLedger((mData as any).dailyAtkLedger, monthKey);
-      let opexMaintenance = sumLedger((mData as any).dailyMaintenanceLedger, monthKey);
-      let opexAsset = sumLedger((mData as any).dailyAssetLedger, monthKey);
-      let opexCasual = sumLedger((mData as any).dailyCasualLedger, monthKey);
+      let opexNonCommodity = sumLedger((mData as any).dailyNonCommodityLedger || (outletMonths as any).dailyNonCommodityLedger, selectedYear, selectedMonth);
+      let opexCommodity = sumLedger((mData as any).dailyCommodityLedger || (outletMonths as any).dailyCommodityLedger, selectedYear, selectedMonth);
+      let opexAtk = sumLedger((mData as any).dailyAtkLedger || (outletMonths as any).dailyAtkLedger, selectedYear, selectedMonth);
+      let opexMaintenance = sumLedger((mData as any).dailyMaintenanceLedger || (outletMonths as any).dailyMaintenanceLedger, selectedYear, selectedMonth);
+      let opexAsset = sumLedger((mData as any).dailyAssetLedger || (outletMonths as any).dailyAssetLedger, selectedYear, selectedMonth);
+      let opexCasual = sumLedger((mData as any).dailyCasualLedger || (outletMonths as any).dailyCasualLedger, selectedYear, selectedMonth);
 
       if (mData.expenses) {
         Object.entries(mData.expenses).forEach(([dateStr, exp]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             if (opexNonCommodity === 0) opexNonCommodity += Number(exp?.nonCommodity) || 0;
             if (opexCommodity === 0) opexCommodity += Number(exp?.commodity) || 0;
             if (opexAtk === 0) opexAtk += Number(exp?.atk) || 0;
@@ -395,10 +416,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const opexPercent = mtdRevenue > 0 ? (opexTotal / mtdRevenue) * 100 : 0;
 
       // Patty Cash Total (Legacy field)
-      let pattyCashTotal = opexTotal + sumLedger((mData as any).dailyThirdPartyLedger, monthKey) + sumLedger((mData as any).dailyCashLedger, monthKey);
+      let pattyCashTotal = opexTotal + sumLedger((mData as any).dailyThirdPartyLedger || (outletMonths as any).dailyThirdPartyLedger, selectedYear, selectedMonth) + sumLedger((mData as any).dailyCashLedger || (outletMonths as any).dailyCashLedger, selectedYear, selectedMonth);
       if (pattyCashTotal === 0 && mData.expenses) {
         Object.entries(mData.expenses).forEach(([dateStr, exp]: [string, any]) => {
-          if (dateStr.startsWith(monthKey)) {
+          if (isDateInPeriod(dateStr, selectedYear, selectedMonth)) {
             pattyCashTotal += (Number(exp?.thirdParty) || 0) + (Number(exp?.cash) || 0);
           }
         });
@@ -473,18 +494,19 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
   const recapSummaryItems = useMemo<OutletSummaryRecapItem[]>(() => {
     return outletDataList.map((d, idx) => {
       const outletMonths = findOutletData(data, d.outlet) || {};
-      const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
 
       // Overtime (Cut-off 26 Bulan Lalu s/d 25 Bulan Ini, contoh: 26 Agustus - 25 September)
       const cutoffStart = `${lastMonthKey}-26`;
       const cutoffEnd = `${monthKey}-25`;
-      const lastMData = getOutletMonthData(outletMonths, lastMonthIdx, lastMonthYear) || {};
+      const lastMData = getStrictOutletMonthData(outletMonths, lastMonthIdx, lastMonthYear) || {};
 
       let otService = 0, otBar = 0, otKitchen = 0, otTotal = 0, otStaffCount = 0;
       if (mData.weeklyOvertime) {
         Object.entries(mData.weeklyOvertime).forEach(([k, entry]: [string, any]) => {
           if (Array.isArray(entry)) {
             entry.forEach((wItem: any) => {
+              if (wItem?.monthKey && wItem.monthKey !== monthKey) return;
               otService += Number(wItem.serviceHours) || 0;
               otBar += Number(wItem.barHours) || 0;
               otKitchen += Number(wItem.kitchenHours) || 0;
@@ -518,8 +540,11 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
         };
 
         Object.entries(combinedDailyOT).forEach(([dateStr, entries]) => {
+          const parts = parseStrictDateParts(dateStr);
+          if (!parts) return;
+          const normDate = `${parts.year}-${String(parts.monthIdx + 1).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
           const rowArr = Array.isArray(entries) ? entries : (entries && typeof entries === 'object' ? Object.values(entries) : []);
-          if (dateStr >= cutoffStart && dateStr <= cutoffEnd && rowArr.length > 0) {
+          if (normDate >= cutoffStart && normDate <= cutoffEnd && rowArr.length > 0) {
             rowArr.forEach((e: any) => {
               const h = Number(e.hours) || Number(e.overtimeHours) || 0;
               if (h > 0) {
@@ -544,7 +569,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       }
       const otAverage = otStaffCount > 0 ? otTotal / otStaffCount : 0;
 
-      // GSI
+      // GSI (Strictly scoped by selectedYear and selectedMonth)
       const extractedGsi = extractAllGSIEntries(outletMonths);
       const combinedDailyGSI: Record<string, any> = {
         ...extractedGsi,
@@ -556,7 +581,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       let gsiTotalResponses = 0;
       Object.entries(combinedDailyGSI).forEach(([dateStr, rawRows]: [string, any]) => {
         const rows = Array.isArray(rawRows) ? rawRows : (rawRows && typeof rawRows === 'object' ? Object.values(rawRows) : []);
-        if (dateStr.startsWith(monthKey) && rows.length > 0) {
+        if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && rows.length > 0) {
           rows.forEach((r: any) => {
             const exc = Number(r.excellent) || 0;
             const gd = Number(r.good) || 0;
@@ -589,35 +614,34 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const validCats = [gsiQos, gsiQof, gsiQob, gsiAos, gsiVfm].filter(v => v > 0);
       const gsiScorePercent = validCats.length > 0 ? validCats.reduce((a, b) => a + b, 0) / validCats.length : 0;
 
-      // Google Review
+      // Google Review (Prefer strict period dailyGoogleReview; only use monthly snapshot matching monthKey)
       let grRating = 0, grTotalReviews = 0;
-      const grData = mData.googleReviews?.[monthKey] || outletMonths.googleReviews?.[monthKey] || mData.googleReview || outletMonths.googleReview;
-      if (grData) {
-        grRating = Number(grData.rating || grData.currentRating) || 0;
-        grTotalReviews = Number(grData.totalReviews || grData.totalReview) || 0;
-      }
-      if (grTotalReviews === 0) {
-        const dailyGR: Record<string, any> = {
-          ...(outletMonths.dailyGoogleReview || {}),
-          ...(mData.dailyGoogleReview || {})
-        };
-        let sCount = 0;
-        let sPoints = 0;
-        Object.entries(dailyGR).forEach(([dStr, val]: [string, any]) => {
-          if (dStr.startsWith(monthKey) && val) {
-            const s1 = Number(val.stars1) || 0;
-            const s2 = Number(val.stars2) || 0;
-            const s3 = Number(val.stars3) || 0;
-            const s4 = Number(val.stars4) || 0;
-            const s5 = Number(val.stars5) || 0;
-            const tot = s1 + s2 + s3 + s4 + s5;
-            sCount += tot;
-            sPoints += (s1 * 1 + s2 * 2 + s3 * 3 + s4 * 4 + s5 * 5);
-          }
-        });
-        if (sCount > 0) {
-          grTotalReviews = sCount;
-          grRating = Number((sPoints / sCount).toFixed(2));
+      const dailyGR: Record<string, any> = {
+        ...(outletMonths.dailyGoogleReview || {}),
+        ...(mData.dailyGoogleReview || {})
+      };
+      let sCount = 0;
+      let sPoints = 0;
+      Object.entries(dailyGR).forEach(([dStr, val]: [string, any]) => {
+        if (isDateInPeriod(dStr, selectedYear, selectedMonth) && val) {
+          const s1 = Number(val.stars1) || 0;
+          const s2 = Number(val.stars2) || 0;
+          const s3 = Number(val.stars3) || 0;
+          const s4 = Number(val.stars4) || 0;
+          const s5 = Number(val.stars5) || 0;
+          const tot = s1 + s2 + s3 + s4 + s5;
+          sCount += tot;
+          sPoints += (s1 * 1 + s2 * 2 + s3 * 3 + s4 * 4 + s5 * 5);
+        }
+      });
+      if (sCount > 0) {
+        grTotalReviews = sCount;
+        grRating = Number((sPoints / sCount).toFixed(2));
+      } else {
+        const grSnap = mData.googleReviews?.[monthKey] || outletMonths.googleReviews?.[monthKey] || (mData.googleReview?.periodKey === monthKey ? mData.googleReview : null);
+        if (grSnap) {
+          grRating = Number(grSnap.rating || grSnap.currentRating) || 0;
+          grTotalReviews = Number(grSnap.totalReviews || grSnap.totalReview) || 0;
         }
       }
 
@@ -629,7 +653,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       };
       Object.entries(combinedCPA).forEach(([dateStr, entries]: [string, any]) => {
         const eArr = Array.isArray(entries) ? entries : (entries && typeof entries === 'object' ? Object.values(entries) : []);
-        if (dateStr.startsWith(monthKey) && eArr.length > 0) {
+        if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && eArr.length > 0) {
           eArr.forEach((e: any) => {
             const cat = String(e.category || '').toUpperCase();
             if (cat.includes('FOOD')) cpaFood++;
@@ -640,7 +664,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       });
       const allComplaints = [...(outletMonths.guestComplaints || []), ...(mData.guestComplaints || [])];
       allComplaints.forEach((c: any) => {
-        if (String(c.date || '').startsWith(monthKey)) {
+        if (isDateInPeriod(String(c.date || ''), selectedYear, selectedMonth)) {
           const cat = String(c.category || c.type || '').toUpperCase();
           if (cat.includes('FOOD')) cpaFood++;
           else if (cat.includes('BEV')) cpaBeverage++;
@@ -665,22 +689,22 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const mpSummary = calculateManpowerSummary(outletMpData);
       const mpFulfillment = mpSummary.grandTotalBudget > 0 ? (mpSummary.grandTotalActual / mpSummary.grandTotalBudget) * 100 : 0;
 
-      // QA 3-Month Rolling Average across 3 consecutive months ending in selectedMonth
-      const qMonths = [(selectedMonth - 2 + 12) % 12, (selectedMonth - 1 + 12) % 12, selectedMonth];
+      // QA 3-Month Rolling Average across 3 consecutive months ending in selectedMonth (handling year boundary)
+      const totalSelectedMonths = selectedYear * 12 + selectedMonth;
+      const qPeriods = [-2, -1, 0].map(offset => {
+        const tm = totalSelectedMonths + offset;
+        return { year: Math.floor(tm / 12), monthIdx: ((tm % 12) + 12) % 12 };
+      });
       let kSum = 0, bSum = 0, sSum = 0, kCnt = 0, bCnt = 0, sCnt = 0;
-      qMonths.forEach(qm => {
-        const qmPrefix = `${selectedYear}-${String(qm + 1).padStart(2, '0')}`;
-        const qmData = outletMonths[String(qm)] || outletMonths[qm] || {};
-        const qmQA = { ...(qmData.dailyQA || {}), ...(globalData?.outlet === d.outlet ? (globalData.dailyQA || {}) : {}) };
+      qPeriods.forEach(qm => {
+        const qmData = getStrictOutletMonthData(outletMonths, qm.monthIdx, qm.year);
+        const qmQA = { ...(outletMonths.dailyQA || {}), ...(qmData.dailyQA || {}), ...(globalData?.outlet === d.outlet ? (globalData.dailyQA || {}) : {}) };
         let mK = 0, mB = 0, mS = 0, mCount = 0;
         Object.entries(qmQA).forEach(([dt, val]: [string, any]) => {
-          if (dt.startsWith(qmPrefix) && val) {
-            const getSec = (sec: any) => {
-              if (!sec) return 0;
-              const vs = [Number(sec.product) || 0, Number(sec.cleanliness) || 0, Number(sec.grooming) || 0].filter(v => v > 0);
-              return vs.length > 0 ? vs.reduce((a, b) => a + b, 0) / vs.length : 0;
-            };
-            const k = getSec(val.kitchen); const b = getSec(val.bar); const s = getSec(val.service);
+          if (isDateInPeriod(dt, qm.year, qm.monthIdx) && val) {
+            const k = calcQAScore(val.kitchen, QA_KITCHEN_SUBJECTS);
+            const b = calcQAScore(val.bar, QA_BAR_SUBJECTS);
+            const s = calcQAScore(val.service, QA_SERVICE_SUBJECTS);
             if (k > 0 || b > 0 || s > 0) {
               mK += k; mB += b; mS += s; mCount++;
             }
@@ -714,10 +738,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
       const energyRatio = d.mtdRevenue > 0 ? (energyTotal / d.mtdRevenue) * 100 : 0;
 
       // Ledgers
-      const thirdPartyTotal = sumLedger(mData.dailyThirdPartyLedger, monthKey);
-      const gasLedgerTotal = sumLedger(mData.dailyGasLedger, monthKey);
-      const complimentaryTotal = sumLedger(mData.dailyComplimentaryLedger, monthKey);
-      const cityLedgerTotal = sumLedger(mData.dailyCityLedger, monthKey);
+      const thirdPartyTotal = sumLedger(mData.dailyThirdPartyLedger || outletMonths.dailyThirdPartyLedger, selectedYear, selectedMonth);
+      const gasLedgerTotal = sumLedger(mData.dailyGasLedger || outletMonths.dailyGasLedger, selectedYear, selectedMonth);
+      const complimentaryTotal = sumLedger(mData.dailyComplimentaryLedger || outletMonths.dailyComplimentaryLedger, selectedYear, selectedMonth);
+      const cityLedgerTotal = sumLedger(mData.dailyCityLedger || outletMonths.dailyCityLedger, selectedYear, selectedMonth);
 
       return {
         no: idx + 1,
@@ -896,20 +920,29 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
 
       for (let m = 0; m < 12; m++) {
         const mKey = `${reportYear}-${String(m + 1).padStart(2, '0')}`;
-        const mData = outletMonths[String(m)] || outletMonths[m] || {};
+        const mData = getStrictOutletMonthData(outletMonths, m, reportYear);
         const sales = mData.sales || { dailyRecording: {} };
+        const combinedDaily = {
+          ...(outletMonths.dailyRecording || {}),
+          ...(outletMonths.sales?.dailyRecording || {}),
+          ...(mData.dailyRecording || {}),
+          ...(sales.dailyRecording || {})
+        };
         
         let mRev = 0;
-        if (sales.dailyRecording) {
-          Object.entries(sales.dailyRecording).forEach(([dateStr, d]: [string, any]) => {
-            if (dateStr.startsWith(mKey)) {
-              const rev = Number(d?.revenue) || 
-                ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
-              mRev += rev;
-            }
-          });
-        }
-        if (mRev === 0 && sales.revenue) {
+        let hasOtherYearEntries = false;
+        Object.entries(combinedDaily).forEach(([dateStr, d]: [string, any]) => {
+          const parts = parseStrictDateParts(dateStr);
+          if (!parts) return;
+          if (parts.year === reportYear && parts.monthIdx === m) {
+            const rev = Number(d?.revenue) || 
+              ((Number(d?.dineInRevenue) || 0) + (Number(d?.takeAwayRevenue) || 0) + (Number(d?.goFoodRevenue) || 0) + (Number(d?.grabFoodRevenue) || 0));
+            mRev += rev;
+          } else if (parts.monthIdx === m) {
+            hasOtherYearEntries = true;
+          }
+        });
+        if (mRev === 0 && sales.revenue && (sales.periodKey === mKey || (!sales.periodKey && !hasOtherYearEntries))) {
           mRev = Number(sales.revenue) || 0;
         }
 

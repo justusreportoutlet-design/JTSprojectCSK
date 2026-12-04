@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppState, LedgerItem, Outlet, CustomSupplier } from '../types';
-import { OUTLETS, INITIAL_STATE, getStoredCustomSuppliers, saveStoredCustomSuppliers } from '../constants';
+import { INITIAL_STATE, getStoredCustomSuppliers, saveStoredCustomSuppliers, getActiveOutletNames, isOutletInactive, findOutletData, getStrictOutletMonthData } from '../constants';
 import { safeStorage } from '../lib/safeStorage';
 import ShareActions from './ShareActions';
 import ExcelJS from 'exceljs';
@@ -111,12 +111,43 @@ export const SupplierExpenseModule: React.FC<Props> = ({
 
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]))
+      .filter(name => !isOutletInactive(name) && !(findOutletData(allMonthlyData, name) as any)?.isDeleted);
+  }, [allMonthlyData, outletConfigVersion]);
 
   const defaultOutlet = isRegionalView 
     ? (propSelectedOutlet || 'ALL')
-    : (propSelectedOutlet || 'SH THE BARN');
+    : (propSelectedOutlet || activeOutletsList[0] || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
+
+  useEffect(() => {
+    if (isRegionalView && activeOutlet !== 'ALL' && isOutletInactive(activeOutlet)) {
+      setActiveOutlet('ALL');
+    }
+  }, [isRegionalView, activeOutlet, outletConfigVersion]);
   const [moduleTab, setModuleTab] = useState<'INPUT' | 'ALOKASI_BUDGET' | 'MATRIX' | 'DAFTAR_SUPPLIER'>('INPUT');
   const [activeSupplierFilter, setActiveSupplierFilter] = useState<string>('ALL');
   const [matrixSearch, setMatrixSearch] = useState<string>('');
@@ -594,14 +625,21 @@ export const SupplierExpenseModule: React.FC<Props> = ({
       }
     }
     if (allMonthlyData) {
-      if (allMonthlyData[outletName] && allMonthlyData[outletName][String(mIdx)]) {
-        return allMonthlyData[outletName][String(mIdx)];
+      const outletNode = findOutletData(allMonthlyData, outletName);
+      if (outletNode) {
+        const strictMonth = getStrictOutletMonthData(outletNode, mIdx, yNum);
+        if (strictMonth && Object.keys(strictMonth).length > 0) {
+          return {
+            ...INITIAL_STATE,
+            ...strictMonth
+          };
+        }
       }
       if (!isRegionalView && propSelectedOutlet && outletName === propSelectedOutlet && allMonthlyData[String(mIdx)]) {
         return allMonthlyData[String(mIdx)];
       }
     }
-    if (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet && mIdx === currentMonthIdx) {
+    if (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet && mIdx === currentMonthIdx && yNum === currentYear) {
       return data;
     }
     return {
@@ -614,9 +652,9 @@ export const SupplierExpenseModule: React.FC<Props> = ({
 
   const targetOutlets = useMemo(() => {
     return isRegionalView
-      ? (activeOutlet === 'ALL' || !activeOutlet ? OUTLETS : [activeOutlet as Outlet])
+      ? (activeOutlet === 'ALL' || !activeOutlet ? (activeOutletsList as Outlet[]) : [activeOutlet as Outlet])
       : [activeOutlet as Outlet];
-  }, [isRegionalView, activeOutlet]);
+  }, [isRegionalView, activeOutlet, activeOutletsList]);
 
   // Aggregate Supplier Data
   const {
@@ -1367,7 +1405,7 @@ export const SupplierExpenseModule: React.FC<Props> = ({
       matrixSheet.addRow([`Periode: ${monthName} ${selectedYear}`]);
       matrixSheet.addRow([]);
 
-      const pivotCols = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet];
+      const pivotCols = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? activeOutletsList : [activeOutlet];
       matrixSheet.addRow(['No', 'Nama Item', 'Supplier', 'Total Qty', 'Harga Rata-rata (Rp)', 'Min Harga (Rp)', 'Max Harga (Rp)', 'Total Belanja (Rp)', '% Share', ...pivotCols.map(o => `Spend ${o}`)]);
 
       filteredMatrixItems.forEach((it, idx) => {
@@ -1555,7 +1593,7 @@ export const SupplierExpenseModule: React.FC<Props> = ({
           >
             Semua Outlet (Regional)
           </button>
-          {OUTLETS.map(outlet => (
+          {activeOutletsList.map(outlet => (
             <button
               key={outlet}
               onClick={() => setActiveOutlet(outlet)}
@@ -3280,7 +3318,7 @@ export const SupplierExpenseModule: React.FC<Props> = ({
           /* OUTLET PIVOT VIEW */
           <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/80">
             {(() => {
-              const pivotOutlets = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet];
+              const pivotOutlets = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? (activeOutletsList as Outlet[]) : [activeOutlet as Outlet];
               return (
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>

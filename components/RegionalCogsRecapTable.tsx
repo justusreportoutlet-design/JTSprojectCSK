@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { getAreaForOutlet, getActiveOutletNames } from '../constants';
+import { getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, isOutletInactive, getStrictOutletMonthData } from '../constants';
 import { AppState } from '../types';
 
 interface Props {
@@ -68,6 +68,19 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
   const [activeArea, setActiveArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
   const [activeOutlet, setActiveOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  const activeAreasMap = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
 
   const currentYear = new Date().getFullYear();
   const currentMonth = new Date().getMonth();
@@ -113,30 +126,41 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
   // List of all active outlets
   const activeOutletsList = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet];
+    if (lockedOutlet) {
+      return (isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted) ? [] : [lockedOutlet];
+    }
     const fromConfig = getActiveOutletNames();
     const fromData = Object.keys(allOutletsData || {});
     const combined = Array.from(new Set([...fromConfig, ...fromData]));
     return combined.filter(name => {
+      if (isOutletInactive(name)) return false;
       const d = allOutletsData?.[name];
       return !d || !d.isDeleted;
     });
-  }, [allOutletsData, lockedOutlet]);
+  }, [allOutletsData, lockedOutlet, outletConfigVersion]);
 
   // Compute 12 metrics per outlet
   const outletsDataList: OutletCogsRowData[] = useMemo(() => {
     return activeOutletsList.map(outletName => {
       const outletDoc = (allOutletsData && allOutletsData[outletName]) || {};
-      const monthDoc = outletDoc[String(selectedMonth)] || outletDoc[selectedMonth] || outletDoc.monthlyData?.[String(selectedMonth)] || {};
+      const monthDoc = getStrictOutletMonthData(outletDoc, selectedMonth, selectedYear);
       const cogsData = monthDoc.monthlyCogsData?.[monthKey] || outletDoc.monthlyCogsData?.[monthKey] || {};
-      const sales = monthDoc.sales || outletDoc.sales || {};
-      const dailyRec = sales.dailyRecording || monthDoc.dailyRecording || outletDoc.dailyRecording || {};
+      const rootSales = outletDoc.sales || {};
+      const sales = monthDoc.sales || {};
+      const dailyRec = {
+        ...(outletDoc.dailyRecording || {}),
+        ...(rootSales.dailyRecording || {}),
+        ...(monthDoc.dailyRecording || {}),
+        ...(sales.dailyRecording || {})
+      };
       const area = getAreaForOutlet(outletName);
 
       // 1. MTD Budget Revenue
       let mtdBudgetRevenue = 0;
       if (sales.monthlyBudgets && sales.monthlyBudgets[monthKey] !== undefined) {
         mtdBudgetRevenue = Number(sales.monthlyBudgets[monthKey]) || 0;
+      } else if (rootSales.monthlyBudgets && rootSales.monthlyBudgets[monthKey] !== undefined) {
+        mtdBudgetRevenue = Number(rootSales.monthlyBudgets[monthKey]) || 0;
       } else if (sales.budgetRevenue !== undefined && Number(sales.budgetRevenue) > 0) {
         mtdBudgetRevenue = Number(sales.budgetRevenue) || 0;
       } else if (cogsData.strategyTargetRevenue !== undefined && Number(cogsData.strategyTargetRevenue) > 0) {
@@ -714,7 +738,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
           <div className="flex flex-wrap items-center gap-3">
             {/* Area Filter Buttons */}
             <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-xl border border-white/10">
-              {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(a => (
+              {['ALL', ...Object.keys(activeAreasMap)].map(a => (
                 <button
                   key={a}
                   onClick={() => setActiveArea(a)}

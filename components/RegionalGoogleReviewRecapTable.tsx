@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { OUTLETS, REGIONAL_AREAS, getAreaForOutlet, getActiveOutletNames, findOutletData, getOutletMonthData } from '../constants';
+import { getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, findOutletData, getStrictOutletMonthData, isOutletInactive, isDateInPeriod, matchDayInPeriod } from '../constants';
 import { RegionalMatrixReportTable } from './RegionalMatrixReportTable';
 
 interface Props {
@@ -52,6 +52,17 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
   const [searchTerm, setSearchTerm] = useState('');
   const [activeAreaFilter, setActiveAreaFilter] = useState(selectedArea || 'ALL');
   const [viewMode, setViewMode] = useState<'MATRIX' | 'STARS' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_LAST_WEEK'>('MATRIX');
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (selectedArea) setActiveAreaFilter(selectedArea);
@@ -62,15 +73,18 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
   const monthKey = `${safeYear}-${String(safeMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[safeMonth] || 'Bulan';
+  const activeAreasMap = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
+  const areaKeys = useMemo(() => Object.keys(activeAreasMap), [activeAreasMap]);
 
   // Process Google Review data per outlet
   const outletRecaps = useMemo<OutletGoogleReviewRecap[]>(() => {
     const activeNames = lockedOutlet
-      ? [lockedOutlet]
-      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
+      ? (isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet])
+      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]))
+          .filter(name => !isOutletInactive(name) && !allOutletsData?.[name]?.isDeleted);
     return activeNames.map(outletName => {
       const outletMonths = findOutletData(allOutletsData, outletName) || {};
-      const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
+      const mData = getStrictOutletMonthData(outletMonths, safeMonth, safeYear);
       const dailyGR: Record<string, any> = {
         ...(outletMonths.dailyGoogleReview || {}),
         ...(mData.dailyGoogleReview || {})
@@ -80,17 +94,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
       const datesFound = new Set<string>();
 
       Object.entries(dailyGR).forEach(([dateStr, d]: [string, any]) => {
-        const isMatch = (() => {
-          if (dateStr.startsWith(monthKey)) return true;
-          if (dateStr.startsWith(`${selectedYear}-${selectedMonth + 1}-`)) return true;
-          const dt = new Date(dateStr);
-          if (!isNaN(dt.getTime()) && dt.getMonth() === selectedMonth && dt.getFullYear() === selectedYear) return true;
-          const dayNum = Number(dateStr);
-          if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) return true;
-          return false;
-        })();
-
-        if (isMatch && d) {
+        if (isDateInPeriod(dateStr, safeYear, safeMonth) && d) {
           datesFound.add(dateStr);
           s1 += Number(d.stars1) || 0;
           s2 += Number(d.stars2) || 0;
@@ -104,30 +108,38 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
       let totalPointsMtd = (s1 * 1) + (s2 * 2) + (s3 * 3) + (s4 * 4) + (s5 * 5);
       let ratingMtd = totalReviewMtd > 0 ? Number((totalPointsMtd / totalReviewMtd).toFixed(2)) : 0;
 
-      // Fallback to outlet's direct googleReview state if daily entries are 0
+      // Fallback to outlet's direct googleReview state ONLY if it belongs to this period
       const directGr = mData.googleReview || {};
       const fallbackTarget = Number(directGr.targetRating) || 5.0;
 
-      if (totalReviewMtd === 0 && (Number(directGr.totalReview) > 0 || Number(directGr.currentRating) > 0)) {
+      if (totalReviewMtd === 0 && (!directGr.periodKey || directGr.periodKey === monthKey) && (Number(directGr.totalReview) > 0 || Number(directGr.currentRating) > 0)) {
         totalReviewMtd = Number(directGr.totalReview) || 0;
         ratingMtd = Number(directGr.currentRating) || 0;
         totalPointsMtd = Math.round(totalReviewMtd * ratingMtd);
       }
 
-      // Check cumulative across all months up to selected month
+      // Check cumulative across all months 0..safeMonth in safeYear, deduplicated by exact date key
       let cumS1 = 0, cumS2 = 0, cumS3 = 0, cumS4 = 0, cumS5 = 0;
-      for (let m = 0; m <= selectedMonth; m++) {
-        const monData = outletMonths[String(m)] || outletMonths[m];
-        if (monData?.dailyGoogleReview) {
-          Object.values(monData.dailyGoogleReview).forEach((d: any) => {
-            cumS1 += Number(d.stars1) || 0;
-            cumS2 += Number(d.stars2) || 0;
-            cumS3 += Number(d.stars3) || 0;
-            cumS4 += Number(d.stars4) || 0;
-            cumS5 += Number(d.stars5) || 0;
-          });
-        }
+      const seenCumDates = new Map<string, any>();
+      for (let m = 0; m <= safeMonth; m++) {
+        const monData = getStrictOutletMonthData(outletMonths, m, safeYear);
+        const monDaily = {
+          ...(outletMonths.dailyGoogleReview || {}),
+          ...(monData?.dailyGoogleReview || {})
+        };
+        Object.entries(monDaily).forEach(([dKey, dVal]: [string, any]) => {
+          if (dVal && isDateInPeriod(dKey, safeYear, m) && !seenCumDates.has(dKey)) {
+            seenCumDates.set(dKey, dVal);
+          }
+        });
       }
+      seenCumDates.forEach((d: any) => {
+        cumS1 += Number(d.stars1) || 0;
+        cumS2 += Number(d.stars2) || 0;
+        cumS3 += Number(d.stars3) || 0;
+        cumS4 += Number(d.stars4) || 0;
+        cumS5 += Number(d.stars5) || 0;
+      });
       const cumulativeTotal = cumS1 + cumS2 + cumS3 + cumS4 + cumS5 || totalReviewMtd;
       const cumPoints = (cumS1 * 1) + (cumS2 * 2) + (cumS3 * 3) + (cumS4 * 4) + (cumS5 * 5);
       const cumulativeRating = cumulativeTotal > 0 ? Number((cumPoints / cumulativeTotal).toFixed(2)) : ratingMtd;
@@ -149,7 +161,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
         daysRecorded: datesFound.size
       };
     });
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, lockedOutlet]);
+  }, [allOutletsData, safeMonth, safeYear, monthKey, lockedOutlet, outletConfigVersion]);
 
   // Filter recaps
   const filteredRecaps = useMemo(() => {
@@ -166,20 +178,16 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
   // Group by Area
   const groupedByArea = useMemo(() => {
-    const groups: Record<string, OutletGoogleReviewRecap[]> = {
-      'JAKARTA': [],
-      'TANGGERANG': [],
-      'BEKASI & CIBUBUR': []
-    };
+    const groups: Record<string, OutletGoogleReviewRecap[]> = {};
+    areaKeys.forEach(k => { groups[k] = []; });
     filteredRecaps.forEach(item => {
-      if (groups[item.area]) {
-        groups[item.area].push(item);
-      } else {
-        groups['JAKARTA'].push(item);
+      if (!groups[item.area]) {
+        groups[item.area] = [];
       }
+      groups[item.area].push(item);
     });
     return groups;
-  }, [filteredRecaps]);
+  }, [filteredRecaps, areaKeys]);
 
   // Helper to compute subtotal or total
   const computeAggregate = (items: OutletGoogleReviewRecap[]) => {
@@ -229,13 +237,11 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
   const dailyMatrix = useMemo(() => {
     const matrix: Record<string, Record<number, { count: number; rating: number; achievement: number; hasData: boolean }>> = {};
-    const targetList = lockedOutlet
-      ? [lockedOutlet]
-      : Array.from(new Set([...OUTLETS, ...outletRecaps.map(r => r.outlet)]));
+    const targetList = outletRecaps.map(r => r.outlet);
 
     targetList.forEach(outletName => {
       const outletMonths = findOutletData(allOutletsData, outletName) || {};
-      const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
+      const mData = getStrictOutletMonthData(outletMonths, safeMonth, safeYear);
       const dailyGR: Record<string, any> = {
         ...(outletMonths.dailyGoogleReview || {}),
         ...(mData.dailyGoogleReview || {})
@@ -249,11 +255,9 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
         if (dailyGR[dateStr]) {
           entry = dailyGR[dateStr];
-        } else if (dailyGR[String(d)]) {
-          entry = dailyGR[String(d)];
         } else {
           for (const [k, val] of Object.entries(dailyGR)) {
-            if (k.endsWith(`-${String(d).padStart(2, '0')}`) || k === `${selectedYear}-${selectedMonth + 1}-${d}`) {
+            if (matchDayInPeriod(k, d, safeYear, safeMonth)) {
               entry = val;
               break;
             }
@@ -290,7 +294,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
     });
 
     return matrix;
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth, lockedOutlet, outletRecaps]);
+  }, [allOutletsData, safeMonth, safeYear, monthKey, daysInMonth, outletRecaps]);
 
   const regionalDailyTotals = useMemo(() => {
     const totals: Record<number, { totalReviews: number; avgRating: number; avgAchievement: number; outletsWithData: number }> = {};
@@ -352,7 +356,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
       });
 
       let rowNum = 1;
-      (['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).forEach(areaKey => {
+      Object.keys(groupedByArea).forEach(areaKey => {
         const areaRows = groupedByArea[areaKey] || [];
         if (areaRows.length === 0) return;
 
@@ -566,9 +570,9 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
                 className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
               >
                 <option value="ALL">Semua Area</option>
-                <option value="JAKARTA">JAKARTA</option>
-                <option value="TANGGERANG">TANGGERANG</option>
-                <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
+                {areaKeys.map(a => (
+                  <option key={a} value={a}>{a}</option>
+                ))}
               </select>
 
               {/* Search */}
@@ -773,7 +777,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
             </thead>
 
             <tbody className="divide-y divide-white/5 text-[11px]">
-              {(['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(areaKey => {
+              {Object.keys(groupedByArea).map(areaKey => {
                 const areaRows = groupedByArea[areaKey] || [];
                 if (areaRows.length === 0) return null;
                 const sub = computeAggregate(areaRows);

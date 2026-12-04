@@ -2,7 +2,7 @@ import React, { useState, useEffect, useMemo } from 'react';
 import { auth } from '../firebase';
 import { GoogleAuthProvider, signInWithPopup, onAuthStateChanged, User } from 'firebase/auth';
 import { Outlet, ModuleType, OutletConfig } from '../types';
-import { OUTLETS, getActiveOutletConfigs } from '../constants';
+import { getActiveOutletConfigs, isOutletInactive } from '../constants';
 import { safeStorage } from '../lib/safeStorage';
 import { OutletControlModal } from './OutletControlModal';
 
@@ -21,24 +21,44 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
   const [outletConfigs, setOutletConfigs] = useState<OutletConfig[]>(() => getActiveOutletConfigs());
 
   const refreshOutlets = (newConfigs?: OutletConfig[]) => {
-    if (newConfigs && newConfigs.length > 0) {
-      setOutletConfigs(newConfigs);
-    } else {
-      setOutletConfigs(getActiveOutletConfigs());
-    }
+    const active = getActiveOutletConfigs(newConfigs);
+    setOutletConfigs(active);
+    setSelectedOutlet(prev => {
+      if (prev && isOutletInactive(prev, newConfigs)) {
+        safeStorage.removeItem('BARN_SELECTED_OUTLET');
+        return '';
+      }
+      return prev;
+    });
   };
+
+  useEffect(() => {
+    const handleConfigChange = (e: any) => {
+      const detail = Array.isArray(e?.detail) ? e.detail : undefined;
+      refreshOutlets(detail);
+    };
+    window.addEventListener('appOutletConfigsChanged', handleConfigChange);
+    window.addEventListener('appOutletDeleted', handleConfigChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleConfigChange);
+      window.removeEventListener('appOutletDeleted', handleConfigChange);
+    };
+  }, []);
 
   const groupedOutlets: Record<string, OutletConfig[]> = useMemo(() => {
     const groups: Record<string, OutletConfig[]> = {};
-    outletConfigs.forEach(cfg => {
-      const areaKey = cfg.area || 'LAINNYA';
-      if (!groups[areaKey]) groups[areaKey] = [];
-      groups[areaKey].push(cfg);
-    });
+    outletConfigs
+      .filter(cfg => !cfg.isDeleted && cfg.isActive !== false)
+      .forEach(cfg => {
+        const areaKey = cfg.area || 'LAINNYA';
+        if (!groups[areaKey]) groups[areaKey] = [];
+        groups[areaKey].push(cfg);
+      });
     return groups;
   }, [outletConfigs]);
 
-  const savedOutlet = (safeStorage.getItem('BARN_SELECTED_OUTLET') as Outlet) || '';
+  const rawSavedOutlet = (safeStorage.getItem('BARN_SELECTED_OUTLET') as Outlet) || '';
+  const savedOutlet = rawSavedOutlet && !isOutletInactive(rawSavedOutlet) ? rawSavedOutlet : '';
   const savedEmail = safeStorage.getItem('MANUAL_USER_EMAIL') || safeStorage.getItem('BARN_USER_SESSION') || '';
 
   const [selectedOutlet, setSelectedOutlet] = useState<Outlet | ''>(savedOutlet);
@@ -64,8 +84,14 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
 
   const handleLoginSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!selectedOutlet) {
-      showToast?.('Silakan pilih outlet terlebih dahulu.', 'error');
+    if (!selectedOutlet || isOutletInactive(selectedOutlet)) {
+      if (selectedOutlet && isOutletInactive(selectedOutlet)) {
+        setSelectedOutlet('');
+        safeStorage.removeItem('BARN_SELECTED_OUTLET');
+        showToast?.(`Outlet ${selectedOutlet} sedang dinonaktifkan (OFF). Silakan pilih outlet aktif lainnya.`, 'error');
+      } else {
+        showToast?.('Silakan pilih outlet terlebih dahulu.', 'error');
+      }
       return;
     }
     const cleanEmail = (emailInput.trim() || activeSessionEmail || '').toLowerCase();
@@ -111,12 +137,16 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
         safeStorage.setItem('MANUAL_USER_EMAIL', userEmail);
         safeStorage.setItem('BARN_USER_SESSION', userEmail);
         
-        if (selectedOutlet) {
+        if (selectedOutlet && !isOutletInactive(selectedOutlet)) {
           safeStorage.setItem('BARN_SELECTED_OUTLET', selectedOutlet);
           showToast?.(`Login Google berhasil! Membuka ${selectedOutlet}...`, 'success');
           onLogin(userEmail, selectedOutlet as Outlet);
           return;
         } else {
+          if (selectedOutlet && isOutletInactive(selectedOutlet)) {
+            setSelectedOutlet('');
+            safeStorage.removeItem('BARN_SELECTED_OUTLET');
+          }
           showToast?.('Berhasil masuk via Google! Silakan pilih outlet Anda untuk melanjutkan.', 'success');
         }
       }

@@ -1,12 +1,15 @@
 import { AppState, Outlet, GSIRow, QAData, VoidBillRecord, OutletManpowerData } from '../types';
 import { 
-  OUTLETS, 
   getActiveOutletNames, 
   getAreaForOutlet, 
   getQaScoreTier, 
   QA_PASSING_SCORES,
   MONTHS,
-  getActiveRegionalAreas
+  getActiveRegionalAreas,
+  isOutletInactive,
+  isDateInPeriod,
+  parseStrictDateParts,
+  getStrictOutletMonthData
 } from '../constants';
 import { 
   extractOutletManpowerMap, 
@@ -71,30 +74,45 @@ export const buildSingleOutletWaReport = (
 
   const { startDay, endDay, label: periodLabel } = getPeriodDayRange(period, daysInMonth);
 
+  if (isOutletInactive(outletName)) {
+    return `*REKAPITULATION OUTLET*\n*${outletName.toUpperCase()}*\n_Outlet sedang dinonaktifkan (OFF)._`;
+  }
+
   // Area resolution
   const areaName = forcedAreaName || getAreaForOutlet(outletName) || 'JAKARTA';
 
   // Outlet data resolution
   const outletDoc = (allOutletsData && allOutletsData[outletName]) || (allOutletsData && allOutletsData[outletName.trim()]) || {};
-  const monthDoc = outletDoc[String(selectedMonth)] || outletDoc[selectedMonth] || outletDoc.monthlyData?.[String(selectedMonth)] || {};
-  const prevMonthDoc = outletDoc[String(prevMonthIdx)] || outletDoc[prevMonthIdx] || outletDoc.monthlyData?.[String(prevMonthIdx)] || {};
+  if (outletDoc?.isDeleted) {
+    return `*REKAPITULATION OUTLET*\n*${outletName.toUpperCase()}*\n_Data outlet tidak tersedia._`;
+  }
+  const monthDoc = getStrictOutletMonthData(outletDoc, selectedMonth, selectedYear);
+  const prevMonthDoc = getStrictOutletMonthData(outletDoc, prevMonthIdx, prevYear);
 
-  const sales = monthDoc.sales || outletDoc.sales || (globalData && globalData.outlet === outletName ? globalData.sales : {});
-  const dailyRec = sales?.dailyRecording || monthDoc.dailyRecording || outletDoc.dailyRecording || {};
+  const rootSales = outletDoc.sales || (globalData && globalData.outlet === outletName ? globalData.sales : {});
+  const sales = monthDoc.sales || {};
+  const dailyRec = {
+    ...(outletDoc.dailyRecording || {}),
+    ...(rootSales?.dailyRecording || {}),
+    ...(monthDoc.dailyRecording || {}),
+    ...(sales?.dailyRecording || {})
+  };
   const cogsData = monthDoc.monthlyCogsData?.[monthKey] || outletDoc.monthlyCogsData?.[monthKey] || {};
 
   // ==========================================
   // 1. REVENUE
   // ==========================================
   let mtdBudgetRevenue = 0;
-  if (sales?.monthlyBudgets && sales.monthlyBudgets[monthKey] !== undefined) {
+  if (sales?.monthlyBudgets?.[monthKey] !== undefined) {
     mtdBudgetRevenue = Number(sales.monthlyBudgets[monthKey]) || 0;
-  } else if (sales?.budgetRevenue !== undefined && Number(sales.budgetRevenue) > 0) {
-    mtdBudgetRevenue = Number(sales.budgetRevenue) || 0;
+  } else if (rootSales?.monthlyBudgets?.[monthKey] !== undefined) {
+    mtdBudgetRevenue = Number(rootSales.monthlyBudgets[monthKey]) || 0;
   } else if (cogsData.strategyTargetRevenue !== undefined && Number(cogsData.strategyTargetRevenue) > 0) {
     mtdBudgetRevenue = Number(cogsData.strategyTargetRevenue) || 0;
   } else if (monthDoc.budgetRevenue !== undefined && Number(monthDoc.budgetRevenue) > 0) {
     mtdBudgetRevenue = Number(monthDoc.budgetRevenue) || 0;
+  } else if (sales?.budgetRevenue !== undefined && Number(sales.budgetRevenue) > 0) {
+    mtdBudgetRevenue = Number(sales.budgetRevenue) || 0;
   }
 
   // If a specific week is chosen, proportionally scale the budget for variance comparison
@@ -135,7 +153,7 @@ export const buildSingleOutletWaReport = (
     let dayRev = 0;
     let dayLunch = 0;
     let dayDinner = 0;
-    const rec = dailyRec[dateStr] || dailyRec[String(d)];
+    const rec = dailyRec[dateStr];
     if (rec) {
       if (rec.revenue !== undefined && Number(rec.revenue) > 0) {
         dayRev = Number(rec.revenue);
@@ -218,12 +236,10 @@ export const buildSingleOutletWaReport = (
     const expensesObj = monthDoc.expenses || outletDoc.expenses || {};
     Object.entries(expensesObj).forEach(([dStr, exp]: [string, any]) => {
       if (!exp) return;
-      // Check date bounds
-      const parts = dStr.split('-');
-      if (parts.length >= 3) {
-        const dNum = parseInt(parts[2], 10);
-        if (dNum < startDay || dNum > endDay) return;
-      }
+      // Check strict period and date bounds
+      if (!isDateInPeriod(dStr, selectedYear, selectedMonth)) return;
+      const parts = parseStrictDateParts(dStr);
+      if (!parts || parts.day < startDay || parts.day > endDay) return;
       belanjaMainStore += Number(exp.mainStore) || 0;
       belanjaMainKitchen += Number(exp.mainKitchen) || 0;
       belanjaCash += (Number(exp.cash) || 0) + (Number(exp.commodity) || 0);
@@ -421,7 +437,7 @@ export const buildSingleOutletWaReport = (
   };
   let grS1 = 0, grS2 = 0, grS3 = 0, grS4 = 0, grS5 = 0;
   Object.entries(dailyGR).forEach(([dStr, r]: [string, any]) => {
-    if (dStr.startsWith(monthKey) && r) {
+    if (isDateInPeriod(dStr, selectedYear, selectedMonth) && r) {
       grS1 += Number(r.stars1) || 0;
       grS2 += Number(r.stars2) || 0;
       grS3 += Number(r.stars3) || 0;
@@ -433,8 +449,8 @@ export const buildSingleOutletWaReport = (
   let totalPointsMtd = (grS1 * 1) + (grS2 * 2) + (grS3 * 3) + (grS4 * 4) + (grS5 * 5);
   let currentRating = totalReviewMtd > 0 ? Number((totalPointsMtd / totalReviewMtd).toFixed(2)) : 0;
 
-  const directGr = monthDoc.googleReview || outletDoc.googleReview || {};
-  if (totalReviewMtd === 0 && Number(directGr.totalReview) > 0) {
+  const directGr = monthDoc.googleReview || {};
+  if (totalReviewMtd === 0 && (!directGr.periodKey || directGr.periodKey === monthKey) && Number(directGr.totalReview) > 0) {
     totalReviewMtd = Number(directGr.totalReview) || 0;
     currentRating = Number(directGr.currentRating) || 0;
   }
@@ -445,7 +461,7 @@ export const buildSingleOutletWaReport = (
   };
   let prevS1 = 0, prevS2 = 0, prevS3 = 0, prevS4 = 0, prevS5 = 0;
   Object.entries(prevGR).forEach(([dStr, r]: [string, any]) => {
-    if (dStr.startsWith(prevMonthKey) && r) {
+    if (isDateInPeriod(dStr, prevYear, prevMonthIdx) && r) {
       prevS1 += Number(r.stars1) || 0;
       prevS2 += Number(r.stars2) || 0;
       prevS3 += Number(r.stars3) || 0;
@@ -471,7 +487,7 @@ export const buildSingleOutletWaReport = (
   let gsiMaxPointsSum = 0;
 
   Object.entries(dailyGSI).forEach(([dStr, rows]) => {
-    if (dStr.startsWith(monthKey) && Array.isArray(rows)) {
+    if (isDateInPeriod(dStr, selectedYear, selectedMonth) && Array.isArray(rows)) {
       let dayMax = 0;
       rows.forEach(r => {
         const exc = Number(r.excellent) || 0;
@@ -501,7 +517,7 @@ export const buildSingleOutletWaReport = (
   let prevGsiPts = 0;
   let prevGsiMaxPts = 0;
   Object.entries(prevDailyGSI).forEach(([dStr, rows]) => {
-    if (dStr.startsWith(prevMonthKey) && Array.isArray(rows)) {
+    if (isDateInPeriod(dStr, prevYear, prevMonthIdx) && Array.isArray(rows)) {
       let dayMax = 0;
       rows.forEach(r => {
         const exc = Number(r.excellent) || 0;
@@ -532,14 +548,11 @@ export const buildSingleOutletWaReport = (
     let total = 0;
     const items: { name: string; qty: number; price: number; reason: string }[] = [];
     Object.entries(ledgerObj).forEach(([dStr, list]) => {
-      // Date filter check
-      let inRange = dStr.startsWith(monthKey);
+      // Strict period date filter check
+      let inRange = isDateInPeriod(dStr, selectedYear, selectedMonth);
       if (period !== 'MTD' && inRange) {
-        const parts = dStr.split('-');
-        if (parts.length >= 3) {
-          const dayNum = parseInt(parts[2], 10);
-          inRange = dayNum >= startDay && dayNum <= endDay;
-        }
+        const parts = parseStrictDateParts(dStr);
+        inRange = Boolean(parts && parts.day >= startDay && parts.day <= endDay);
       }
 
       if (inRange && Array.isArray(list)) {
@@ -582,20 +595,21 @@ export const buildSingleOutletWaReport = (
     if (!vObj) return;
     if (Array.isArray(vObj)) {
       vObj.forEach((r: any) => {
-        if (r && String(r.date || '').startsWith(monthKey)) {
+        const dVal = String(r?.date || '');
+        if (r && isDateInPeriod(dVal, selectedYear, selectedMonth)) {
           if (period !== 'MTD') {
-            const dayNum = parseInt(String(r.date || '').split('-')[2], 10);
-            if (dayNum < startDay || dayNum > endDay) return;
+            const parts = parseStrictDateParts(dVal);
+            if (!parts || parts.day < startDay || parts.day > endDay) return;
           }
           if (!r.outlet || r.outlet === outletName) voidRecords.push(r);
         }
       });
     } else if (typeof vObj === 'object') {
       Object.entries(vObj).forEach(([dKey, list]) => {
-        let inRange = String(dKey).startsWith(monthKey);
+        let inRange = isDateInPeriod(dKey, selectedYear, selectedMonth);
         if (period !== 'MTD' && inRange) {
-          const dayNum = parseInt(dKey.split('-')[2], 10);
-          inRange = dayNum >= startDay && dayNum <= endDay;
+          const parts = parseStrictDateParts(dKey);
+          inRange = Boolean(parts && parts.day >= startDay && parts.day <= endDay);
         }
         if (inRange && Array.isArray(list)) {
           list.forEach((r: any) => {
@@ -646,7 +660,7 @@ export const buildSingleOutletWaReport = (
   let qaSSum = 0, qaSCount = 0;
 
   Object.entries(dailyQA).forEach(([dStr, qa]) => {
-    if (dStr.startsWith(monthKey) && qa) {
+    if (isDateInPeriod(dStr, selectedYear, selectedMonth) && qa) {
       const getSecAvg = (sec?: any) => {
         if (!sec) return 0;
         const vals = [Number(sec.product) || 0, Number(sec.cleanliness) || 0, Number(sec.grooming) || 0].filter(v => v > 0);
@@ -849,7 +863,7 @@ export const buildAreaWaReport = (
   period: WaReportPeriod = 'MTD'
 ): string => {
   const activeAreas = getActiveRegionalAreas();
-  const outletList = activeAreas[areaName] || [];
+  const outletList = (activeAreas[areaName] || []).filter(name => !isOutletInactive(name) && !allOutletsData?.[name]?.isDeleted);
 
   if (outletList.length === 0) {
     return `*REKAPITULATION OUTLET*\n*AREA* : ${areaName.toUpperCase()}\n\n_Tidak ada outlet aktif di area ini._`;
@@ -873,12 +887,18 @@ export const buildAllOutletsWaReport = (
   targetOutlets?: string[],
   period: WaReportPeriod = 'MTD'
 ): string => {
-  const activeNames = targetOutlets && targetOutlets.length > 0
+  const baseList = targetOutlets && targetOutlets.length > 0
     ? targetOutlets
-    : getActiveOutletNames().filter(name => {
-        const d = allOutletsData?.[name];
-        return !d || !d.isDeleted;
-      });
+    : getActiveOutletNames();
+  const activeNames = baseList.filter(name => {
+    if (isOutletInactive(name)) return false;
+    const d = allOutletsData?.[name];
+    return !d || !d.isDeleted;
+  });
+
+  if (activeNames.length === 0) {
+    return `*REKAPITULATION OUTLET*\n\n_Tidak ada outlet aktif._`;
+  }
 
   const outletSections = activeNames.map((oName, idx) => {
     const area = getAreaForOutlet(oName) || 'JAKARTA';
@@ -913,7 +933,9 @@ export const generateRegionalWaReport = ({
   globalData,
 }: GenerateWaReportOptions): string => {
   if (scope === 'SELECTED') {
-    const outlet = targetOutlet || getActiveOutletNames()[0] || 'SH CIPETE';
+    const activeFirst = getActiveOutletNames().find(n => !isOutletInactive(n)) || '';
+    const outlet = targetOutlet && !isOutletInactive(targetOutlet) ? targetOutlet : (targetOutlet || activeFirst);
+    if (!outlet) return `*REKAPITULATION OUTLET*\n\n_Tidak ada outlet aktif._`;
     const area = targetArea || getAreaForOutlet(outlet) || 'JAKARTA';
     return buildSingleOutletWaReport(outlet, selectedMonth, selectedYear, allOutletsData, globalData, 1, period, area);
   }

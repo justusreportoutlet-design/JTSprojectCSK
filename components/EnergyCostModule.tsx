@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useMemo, useRef } from 'react';
 import { AppState, Outlet } from '../types';
-import { OUTLETS } from '../constants';
+import { getActiveOutletNames, isOutletInactive, findOutletData, getStrictOutletMonthData } from '../constants';
 import { toLocalDateStr } from '../lib/dateUtils';
 import { safeClipboard } from '../lib/safeStorage';
 import ShareActions from './ShareActions';
@@ -66,6 +66,33 @@ export const EnergyCostModule: React.FC<Props> = ({
 
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  React.useEffect(() => {
+    const handleCfg = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfg);
+    window.addEventListener('appOutletDeleted', handleCfg);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfg);
+      window.removeEventListener('appOutletDeleted', handleCfg);
+    };
+  }, []);
+
+  React.useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return getActiveOutletNames().filter(o => {
+      const oData = findOutletData(allMonthlyData, o);
+      return !isOutletInactive(o) && !(oData as any)?.isDeleted;
+    });
+  }, [outletConfigVersion, allMonthlyData]);
 
   const isOutletLocked = Boolean(lockedOutlet);
   const effectiveSelectedOutlet = lockedOutlet || propSelectedOutlet;
@@ -93,9 +120,21 @@ export const EnergyCostModule: React.FC<Props> = ({
     }
   }, [lockedOutlet, effectiveSelectedOutlet, isRegionalView, activeTab]);
 
+  React.useEffect(() => {
+    if (activeOutlet !== 'ALL' && !isOutletLocked && activeOutletsList.length > 0 && !activeOutletsList.includes(activeOutlet)) {
+      setActiveOutlet('ALL');
+    }
+  }, [activeOutletsList, activeOutlet, isOutletLocked]);
+
   const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
   const reportId = `energy-cost-${activeOutlet}-${monthPrefix}`;
+
+  React.useEffect(() => {
+    if (!selectedDate.startsWith(monthPrefix)) {
+      setSelectedDate(`${monthPrefix}-01`);
+    }
+  }, [monthPrefix, selectedDate]);
 
   const daysInMonth = useMemo(() => {
     return new Date(selectedYear, selectedMonth + 1, 0).getDate();
@@ -107,20 +146,17 @@ export const EnergyCostModule: React.FC<Props> = ({
       return data;
     }
     if (!allMonthlyData) {
-      return (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet) ? data : null;
+      return (propSelectedOutlet && propSelectedOutlet !== 'ALL' && outletName === propSelectedOutlet && mIdx === currentMonthIdx && yr === currentYear) ? data : null;
     }
 
-    if (allMonthlyData[outletName]) {
-      const outletBucket = allMonthlyData[outletName];
-      if (outletBucket[String(mIdx)]) return outletBucket[String(mIdx)];
-      if (outletBucket[mIdx]) return outletBucket[mIdx];
-      const ymKey = `${yr}-${String(mIdx + 1).padStart(2, '0')}`;
-      if (outletBucket[ymKey]) return outletBucket[ymKey];
+    const foundOutlet = findOutletData(allMonthlyData, outletName);
+    if (foundOutlet) {
+      return getStrictOutletMonthData(foundOutlet, mIdx, yr) as AppState | null;
     }
     if (!isRegionalView && propSelectedOutlet && outletName === propSelectedOutlet) {
-      if (allMonthlyData[String(mIdx)]) return allMonthlyData[String(mIdx)];
-      if (allMonthlyData[mIdx]) return allMonthlyData[mIdx];
-      return data;
+      const mData = allMonthlyData[String(mIdx)] || allMonthlyData[mIdx];
+      if (mData) return mData;
+      return (mIdx === currentMonthIdx && yr === currentYear) ? data : null;
     }
     return null;
   };
@@ -385,7 +421,7 @@ export const EnergyCostModule: React.FC<Props> = ({
 
   // Compile monthly breakdown data for all days 1..daysInMonth
   const monthlyData = useMemo(() => {
-    const targetOutlets = lockedOutlet ? [lockedOutlet] : (activeOutlet === 'ALL' ? OUTLETS : [activeOutlet]);
+    const targetOutlets = lockedOutlet ? [lockedOutlet] : (activeOutlet === 'ALL' ? activeOutletsList : [activeOutlet]);
     const dailyRows: Array<{
       date: string;
       day: number;
@@ -501,7 +537,7 @@ export const EnergyCostModule: React.FC<Props> = ({
 
   // Outlet comparison data for selected month
   const outletComparisonData = useMemo(() => {
-    const outletsToCompare = lockedOutlet ? [lockedOutlet] : OUTLETS;
+    const outletsToCompare = lockedOutlet ? [lockedOutlet] : activeOutletsList;
     return outletsToCompare.map(outlet => {
       const state = resolveOutletState(outlet, selectedMonth, selectedYear);
       let elec = 0, water = 0, gas = 0;
@@ -535,7 +571,7 @@ export const EnergyCostModule: React.FC<Props> = ({
         totalCost: total
       };
     });
-  }, [selectedMonth, selectedYear, daysInMonth, monthPrefix, data, allMonthlyData]);
+  }, [selectedMonth, selectedYear, daysInMonth, monthPrefix, data, allMonthlyData, activeOutletsList]);
 
   // Donut chart distribution
   const pieData = useMemo(() => {
@@ -675,7 +711,7 @@ export const EnergyCostModule: React.FC<Props> = ({
                 className="bg-slate-950 border border-white/10 text-white font-bold text-xs rounded-xl px-3 py-1.5 outline-none cursor-pointer"
               >
                 <option value="ALL">ALL OUTLETS</option>
-                {OUTLETS.map(out => (
+                {activeOutletsList.map(out => (
                   <option key={out} value={out}>{out}</option>
                 ))}
               </select>

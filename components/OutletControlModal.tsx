@@ -6,7 +6,8 @@ import {
   OUTLET_TYPES, 
   MONTH_NAMES, 
   saveActiveOutletConfigs, 
-  getActiveOutletConfigs, 
+  getActiveOutletConfigs,
+  getAllOutletConfigs,
   markOutletDeleted,
   DEFAULT_BANKING_PROMOS,
   DEFAULT_STRATEGY_MENU_CATALOG,
@@ -44,8 +45,12 @@ export const OutletControlModal: React.FC<Props> = ({
     }
   }, [isOpen, initialTab]);
 
-  // Outlet State
-  const [outletConfigs, setOutletConfigs] = useState<OutletConfig[]>(() => getActiveOutletConfigs());
+  // Outlet State (includes OFF outlets so Admin can toggle them back ON)
+  const [outletConfigs, setOutletConfigs] = useState<OutletConfig[]>(() => getAllOutletConfigs());
+  const activeOnlyOutletConfigs = useMemo(
+    () => outletConfigs.filter(o => !o.isDeleted && o.isActive !== false),
+    [outletConfigs]
+  );
   const [outletSearch, setOutletSearch] = useState('');
   const [outletAreaFilter, setOutletAreaFilter] = useState('ALL');
   const [outletTypeFilter, setOutletTypeFilter] = useState('ALL');
@@ -156,9 +161,10 @@ export const OutletControlModal: React.FC<Props> = ({
         if (outletSnap.exists()) {
           const data = outletSnap.data();
           if (Array.isArray(data.outlets) && data.outlets.length > 0) {
-            setOutletConfigs(data.outlets);
-            saveActiveOutletConfigs(data.outlets);
-            onOutletsChange?.(data.outlets);
+            const normalized = getAllOutletConfigs(data.outlets);
+            setOutletConfigs(normalized);
+            saveActiveOutletConfigs(normalized);
+            onOutletsChange?.(normalized);
           }
         }
       } catch (err) {
@@ -279,6 +285,7 @@ export const OutletControlModal: React.FC<Props> = ({
       name: finalName,
       area: finalArea,
       type: finalType,
+      isActive: true,
       createdAt: new Date().toISOString()
     };
 
@@ -398,6 +405,37 @@ export const OutletControlModal: React.FC<Props> = ({
     setOutletToEdit(null);
   };
 
+  const handleToggleOutletActive = async (outlet: OutletConfig) => {
+    const nextIsActive = outlet.isActive === false;
+    const updated = outletConfigs.map(o =>
+      (o.id === outlet.id || o.name === outlet.name)
+        ? { ...o, isActive: nextIsActive }
+        : o
+    );
+
+    setOutletConfigs(updated);
+    saveActiveOutletConfigs(updated);
+    onOutletsChange?.(updated);
+
+    if (!nextIsActive && selectedPromoOutlet === outlet.name) {
+      setSelectedPromoOutlet('ALL');
+    }
+
+    try {
+      const ref = doc(db, 'system_config', 'outlet_control');
+      await setDoc(ref, { outlets: updated, updatedAt: new Date().toISOString() }, { merge: true });
+    } catch (e) {
+      console.warn('[OutletControl] Failed to toggle outlet active status on cloud:', e);
+    }
+
+    showToast?.(
+      nextIsActive
+        ? `Outlet ${outlet.name} diaktifkan (ON) — kembali tampil di pilihan outlet & Regional.`
+        : `Outlet ${outlet.name} dinonaktifkan (OFF) — disembunyikan dari pilihan outlet & Regional.`,
+      nextIsActive ? 'success' : 'info'
+    );
+  };
+
   // Promo Handlers
   const currentPeriodKey = `${promoPeriodYear}-${(promoPeriodMonth + 1).toString().padStart(2, '0')}`;
   const periodSetting = promoSettings?.periodSettings?.[currentPeriodKey];
@@ -422,8 +460,8 @@ export const OutletControlModal: React.FC<Props> = ({
       const configRef = doc(db, 'system_config', 'promo_settings');
       await setDoc(configRef, { ...newSettings, customBankPromos: targetPromoList, updatedAt: new Date().toISOString() }, { merge: true });
 
-      // Realtime push to all outlet documents in dashboards collection
-      for (const out of outletConfigs) {
+      // Realtime push to all active outlet documents in dashboards collection
+      for (const out of activeOnlyOutletConfigs) {
         try {
           const outletDocRef = doc(db, 'dashboards', out.name);
           await setDoc(outletDocRef, {
@@ -1014,17 +1052,26 @@ export const OutletControlModal: React.FC<Props> = ({
                         <th className="py-3.5 px-5">Wilayah Area</th>
                         <th className="py-3.5 px-5">Klasifikasi Jenis</th>
                         <th className="py-3.5 px-5 text-center">Status</th>
-                        <th className="py-3.5 px-5 text-center w-28">Aksi</th>
+                        <th className="py-3.5 px-5 text-center w-64">Aksi</th>
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-white/5 font-medium text-slate-200">
-                      {filteredOutlets.map((outlet, idx) => (
-                        <tr key={outlet.id || outlet.name} className="hover:bg-white/[0.03] transition-colors">
+                      {filteredOutlets.map((outlet, idx) => {
+                        const isOutletOn = outlet.isActive !== false;
+                        return (
+                        <tr
+                          key={outlet.id || outlet.name}
+                          className={`transition-colors ${
+                            isOutletOn
+                              ? 'hover:bg-white/[0.03]'
+                              : 'bg-rose-950/10 opacity-60 hover:opacity-85'
+                          }`}
+                        >
                           <td className="py-3.5 px-5 text-center font-mono text-slate-500 font-bold">{idx + 1}</td>
                           <td className="py-3.5 px-5">
                             <div className="font-black text-white text-xs sm:text-sm tracking-tight flex items-center gap-2">
-                              <i className="fas fa-building text-amber-400 text-xs"></i>
-                              {outlet.name}
+                              <i className={`fas fa-building text-xs ${isOutletOn ? 'text-amber-400' : 'text-slate-500'}`}></i>
+                              <span className={!isOutletOn ? 'line-through text-slate-400' : ''}>{outlet.name}</span>
                             </div>
                           </td>
                           <td className="py-3.5 px-5">
@@ -1049,12 +1096,29 @@ export const OutletControlModal: React.FC<Props> = ({
                             </span>
                           </td>
                           <td className="py-3.5 px-5 text-center">
-                            <span className="px-2 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-emerald-500/20 text-emerald-400 border border-emerald-500/30">
-                              Aktif
+                            <span className={`px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider border whitespace-nowrap ${
+                              isOutletOn
+                                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                                : 'bg-rose-500/20 text-rose-300 border-rose-500/40'
+                            }`}>
+                              {isOutletOn ? '● AKTIF (ON)' : '○ NONAKTIF (OFF)'}
                             </span>
                           </td>
                           <td className="py-3.5 px-5 text-center">
-                            <div className="flex items-center justify-center gap-2">
+                            <div className="flex items-center justify-center gap-1.5">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleOutletActive(outlet)}
+                                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all border flex items-center justify-center gap-1.5 active:scale-95 cursor-pointer shadow-sm ${
+                                  isOutletOn
+                                    ? 'bg-emerald-600/25 hover:bg-rose-600 text-emerald-300 hover:text-white border-emerald-500/40 hover:border-rose-500'
+                                    : 'bg-rose-600/25 hover:bg-emerald-600 text-rose-300 hover:text-white border-rose-500/40 hover:border-emerald-500'
+                                }`}
+                                title={isOutletOn ? 'Matikan (OFF) outlet ini dari pilihan & Regional' : 'Aktifkan (ON) kembali outlet ini'}
+                              >
+                                <i className={`fas ${isOutletOn ? 'fa-toggle-on' : 'fa-toggle-off'} text-xs`}></i>
+                                {isOutletOn ? 'ON' : 'OFF'}
+                              </button>
                               <button
                                 type="button"
                                 onClick={() => handleStartEdit(outlet)}
@@ -1076,7 +1140,8 @@ export const OutletControlModal: React.FC<Props> = ({
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                       {filteredOutlets.length === 0 && (
                         <tr>
                           <td colSpan={6} className="py-12 text-center text-slate-500 font-bold uppercase text-xs">
@@ -1115,7 +1180,7 @@ export const OutletControlModal: React.FC<Props> = ({
                       className="bg-slate-950 border border-amber-500/30 text-amber-300 text-xs font-bold rounded-lg px-2.5 py-1.5 outline-none max-w-[160px]"
                     >
                       <option value="ALL">Semua Outlet</option>
-                      {outletConfigs.map(o => (
+                      {activeOnlyOutletConfigs.map(o => (
                         <option key={o.id} value={o.name}>{o.name}</option>
                       ))}
                     </select>
@@ -1324,7 +1389,7 @@ export const OutletControlModal: React.FC<Props> = ({
                     ) : (
                       bankPromosList.map((promo) => {
                         const isAllOutlets = !promo.targetOutlets || promo.targetOutlets.length === 0 || promo.targetOutlets.includes('ALL');
-                        const targetList = isAllOutlets ? outletConfigs.map(o => o.name) : promo.targetOutlets!;
+                        const targetList = isAllOutlets ? activeOnlyOutletConfigs.map(o => o.name) : promo.targetOutlets!;
 
                         return (
                           <div
@@ -2343,7 +2408,7 @@ export const OutletControlModal: React.FC<Props> = ({
                         type="button"
                         onClick={() => setPromoTargetOutlets(['ALL'])}
                         className={`px-3 py-1 rounded-lg text-[9px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                          promoTargetOutlets.includes('ALL') || promoTargetOutlets.length === outletConfigs.length
+                          promoTargetOutlets.includes('ALL') || promoTargetOutlets.length === activeOnlyOutletConfigs.length
                             ? 'bg-emerald-500 text-slate-950 shadow-sm'
                             : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
                         }`}
@@ -2365,7 +2430,7 @@ export const OutletControlModal: React.FC<Props> = ({
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <span className="text-[8px] font-bold text-slate-500 uppercase tracking-wider mr-1">Pilih Cepat Wilayah:</span>
                     {OUTLET_AREAS.map(area => {
-                      const areaOutlets = outletConfigs.filter(o => o.area === area).map(o => o.name);
+                      const areaOutlets = activeOnlyOutletConfigs.filter(o => o.area === area).map(o => o.name);
                       const isAreaAllSelected = areaOutlets.length > 0 && areaOutlets.every(n => promoTargetOutlets.includes('ALL') || promoTargetOutlets.includes(n));
                       return (
                         <button
@@ -2378,7 +2443,7 @@ export const OutletControlModal: React.FC<Props> = ({
                                 return current.filter(n => !areaOutlets.includes(n));
                               } else {
                                 const next = Array.from(new Set([...current, ...areaOutlets]));
-                                if (next.length === outletConfigs.length) return ['ALL'];
+                                if (next.length === activeOnlyOutletConfigs.length) return ['ALL'];
                                 return next;
                               }
                             });
@@ -2397,7 +2462,7 @@ export const OutletControlModal: React.FC<Props> = ({
 
                   {/* Outlet Cards Checklist */}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-52 overflow-y-auto custom-scrollbar p-1">
-                    {outletConfigs.map(outlet => {
+                    {activeOnlyOutletConfigs.map(outlet => {
                       const isChecked = promoTargetOutlets.includes('ALL') || promoTargetOutlets.includes(outlet.name);
                       return (
                         <label
@@ -2405,7 +2470,7 @@ export const OutletControlModal: React.FC<Props> = ({
                           onClick={(e) => {
                             e.preventDefault();
                             setPromoTargetOutlets(prev => {
-                              const allNames = outletConfigs.map(o => o.name);
+                              const allNames = activeOnlyOutletConfigs.map(o => o.name);
                               let current = prev.includes('ALL') ? [...allNames] : [...prev];
                               if (current.includes(outlet.name)) {
                                 current = current.filter(n => n !== outlet.name);
@@ -2448,9 +2513,9 @@ export const OutletControlModal: React.FC<Props> = ({
                   {/* Summary Indicator */}
                   <div className="flex items-center justify-between text-[10px] font-bold text-slate-400 border-t border-white/5 pt-2">
                     <span>Status Penerapan:</span>
-                    {promoTargetOutlets.includes('ALL') || promoTargetOutlets.length === outletConfigs.length ? (
+                    {promoTargetOutlets.includes('ALL') || promoTargetOutlets.length === activeOnlyOutletConfigs.length ? (
                       <span className="text-emerald-400 font-black flex items-center gap-1">
-                        <i className="fas fa-globe text-xs"></i> Berlaku untuk SEMUA OUTLET ({outletConfigs.length} Outlet)
+                        <i className="fas fa-globe text-xs"></i> Berlaku untuk SEMUA OUTLET ({activeOnlyOutletConfigs.length} Outlet)
                       </span>
                     ) : promoTargetOutlets.length === 0 ? (
                       <span className="text-rose-400 font-black">
@@ -2458,7 +2523,7 @@ export const OutletControlModal: React.FC<Props> = ({
                       </span>
                     ) : (
                       <span className="text-amber-400 font-black flex items-center gap-1">
-                        <i className="fas fa-check-circle text-xs"></i> Berlaku untuk {promoTargetOutlets.length} dari {outletConfigs.length} Outlet Terpilih
+                        <i className="fas fa-check-circle text-xs"></i> Berlaku untuk {promoTargetOutlets.length} dari {activeOnlyOutletConfigs.length} Outlet Terpilih
                       </span>
                     )}
                   </div>

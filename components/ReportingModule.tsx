@@ -1,6 +1,6 @@
 import React, { useRef, useState, useMemo, useEffect } from 'react';
 import { AppState, DailySalesData, ExpenseData, LedgerItem, Outlet, GSIRow, GoogleReviewData } from '../types';
-import { OT_RATE, INITIAL_GSI_STRUCTURE, getStoredBankPromos } from '../constants';
+import { OT_RATE, INITIAL_GSI_STRUCTURE, getStoredBankPromos, isDateInPeriod } from '../constants';
 import ShareActions from './ShareActions';
 import { safeWindow } from '../lib/safeStorage';
 import { ResponsiveContainer, BarChart, Bar, AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, Legend, Text } from 'recharts';
@@ -9,7 +9,7 @@ import { saveAs } from 'file-saver';
 
 interface Props {
   data: AppState;
-  filters: { month: string; startDate: string; endDate: string };
+  filters: { month: string; year?: string; startDate: string; endDate: string };
   selectedOutlet: Outlet;
   allMonthlyData?: Record<string, Partial<AppState>>;
 }
@@ -805,13 +805,15 @@ const ReportingModule: React.FC<Props> = ({ data, filters, selectedOutlet, allMo
     let s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
     if (!filters.month || !allMonthlyData) return { stars1: s1, stars2: s2, stars3: s3, stars4: s4, stars5: s5 };
 
-    const currentMonthIdx = parseInt(filters.month);
+    const currentMonthIdx = parseInt(filters.month, 10);
+    const activeYear = parseInt(filters?.year || safeStartDate.substring(0, 4), 10) || new Date().getFullYear();
     
-    // Sum daily from the beginning of recorded data strictly up to currentMonthIdx - 1
+    // Sum daily from the beginning of the selected year strictly up to currentMonthIdx - 1
     for (let m = 0; m < currentMonthIdx; m++) {
       const monthData = allMonthlyData[m.toString()];
       if (monthData && monthData.dailyGoogleReview) {
-        Object.values(monthData.dailyGoogleReview).forEach((day: any) => {
+        Object.entries(monthData.dailyGoogleReview).forEach(([dateStr, day]: [string, any]) => {
+          if (!isDateInPeriod(dateStr, activeYear, m)) return;
           s1 += (day.stars1 || 0);
           s2 += (day.stars2 || 0);
           s3 += (day.stars3 || 0);
@@ -821,16 +823,17 @@ const ReportingModule: React.FC<Props> = ({ data, filters, selectedOutlet, allMo
       }
     }
     return { stars1: s1, stars2: s2, stars3: s3, stars4: s4, stars5: s5 };
-  }, [allMonthlyData, safeStartDate]);
+  }, [allMonthlyData, safeStartDate, filters.month, filters.year]);
 
   const lastMonthGoogleReview = cumulativePastMonthsReview;
 
-  // MTD CURRENT MONTH ONLY (from monthly data)
+  // MTD CURRENT MONTH ONLY (strictly filtered by active month/date range)
   const mtdGoogleReview = useMemo(() => {
     let s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
     if (!mergedDailyGoogleReview) return { stars1: s1, stars2: s2, stars3: s3, stars4: s4, stars5: s5 };
     
-    Object.values(mergedDailyGoogleReview).forEach((review: any) => {
+    Object.entries(mergedDailyGoogleReview).forEach(([dateStr, review]: [string, any]) => {
+      if (!isMTD(dateStr)) return;
       s1 += (review.stars1 || 0);
       s2 += (review.stars2 || 0);
       s3 += (review.stars3 || 0);
@@ -838,7 +841,7 @@ const ReportingModule: React.FC<Props> = ({ data, filters, selectedOutlet, allMo
       s5 += (review.stars5 || 0);
     });
     return { stars1: s1, stars2: s2, stars3: s3, stars4: s4, stars5: s5 };
-  }, [mergedDailyGoogleReview]);
+  }, [mergedDailyGoogleReview, safeStartDate]);
 
   const mtdTotalVotes = mtdGoogleReview.stars1 + mtdGoogleReview.stars2 + mtdGoogleReview.stars3 + mtdGoogleReview.stars4 + mtdGoogleReview.stars5;
   const mtdTotalPoints = mtdGoogleReview.stars1 * 1 + mtdGoogleReview.stars2 * 2 + mtdGoogleReview.stars3 * 3 + mtdGoogleReview.stars4 * 4 + mtdGoogleReview.stars5 * 5;

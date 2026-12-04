@@ -1,8 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, Outlet, OvertimeEntry, WeeklyOvertimeEntry } from '../types';
 import { 
-  OUTLETS, 
-  REGIONAL_AREAS, 
   MONTHS,
   getStoredOtBudgetSettings,
   saveStoredOtBudgetSettings,
@@ -11,7 +9,10 @@ import {
   DivisionNotes,
   getActiveOutletNames,
   getActiveRegionalAreas,
-  getAreaForOutlet
+  getAreaForOutlet,
+  isOutletInactive,
+  getStrictOutletMonthData,
+  parseStrictDateParts
 } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -64,6 +65,17 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
   const [divisionNotes, setDivisionNotes] = useState<DivisionNotes>(() => getStoredDivisionNotes(monthKey));
   const [editingDivisionNote, setEditingDivisionNote] = useState<string | null>(null);
   const [tempNoteText, setTempNoteText] = useState<string>('');
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  React.useEffect(() => {
+    const handleConfigChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleConfigChange);
+    window.addEventListener('appOutletDeleted', handleConfigChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleConfigChange);
+      window.removeEventListener('appOutletDeleted', handleConfigChange);
+    };
+  }, []);
 
   // Reload notes if monthKey changes
   React.useEffect(() => {
@@ -133,50 +145,57 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
     return 'OTHER';
   };
 
+  const activeAreaMap = useMemo(() => {
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+    return getActiveRegionalAreas(activeNames);
+  }, [outletConfigVersion, allOutletsData]);
+
   // Determine target outlets
   const displayedOutlets = useMemo(() => {
     if (lockedOutlet) {
-      return [lockedOutlet as Outlet];
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet as Outlet];
     }
-    const activeNames = getActiveOutletNames() as Outlet[];
-    const activeAreas = getActiveRegionalAreas();
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted) as Outlet[];
     let list: Outlet[] = [...activeNames];
-    if (localArea !== 'ALL' && activeAreas[localArea]) {
-      list = activeAreas[localArea];
+    if (localArea !== 'ALL') {
+      if (activeAreaMap[localArea]) {
+        list = activeAreaMap[localArea];
+      } else {
+        list = list.filter(o => getAreaForOutlet(o) === localArea);
+      }
     }
     if (localOutlet && localOutlet !== 'ALL') {
       list = list.filter(o => o === localOutlet);
     }
     return list;
-  }, [localArea, localOutlet, lockedOutlet]);
+  }, [localArea, localOutlet, lockedOutlet, activeAreaMap, outletConfigVersion, allOutletsData]);
 
   // Group outlets by area
   const areaGroups = useMemo(() => {
     if (lockedOutlet) {
-      return [{ areaName: getAreaForOutlet(lockedOutlet), outlets: [lockedOutlet as Outlet] }];
+      return [{ areaName: getAreaForOutlet(lockedOutlet), outlets: displayedOutlets }];
     }
-    const activeAreas = getActiveRegionalAreas();
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
+    const areas = Object.keys(activeAreaMap);
     if (localOutlet && localOutlet !== 'ALL') {
-      const parentArea = areas.find(a => (activeAreas[a] || []).includes(localOutlet as Outlet)) || getAreaForOutlet(localOutlet);
-      return [{ areaName: parentArea, outlets: [localOutlet as Outlet] }];
+      const parentArea = areas.find(a => (activeAreaMap[a] || []).includes(localOutlet as Outlet)) || getAreaForOutlet(localOutlet);
+      return [{ areaName: parentArea, outlets: displayedOutlets }];
     }
-    if (localArea !== 'ALL' && activeAreas[localArea]) {
-      return [{ areaName: localArea, outlets: activeAreas[localArea].filter(o => displayedOutlets.includes(o)) }];
+    if (localArea !== 'ALL') {
+      return [{ areaName: localArea, outlets: (activeAreaMap[localArea] || displayedOutlets).filter(o => displayedOutlets.includes(o)) }].filter(g => g.outlets.length > 0);
     }
     return areas.map(a => ({
       areaName: a,
-      outlets: (activeAreas[a] || []).filter(o => displayedOutlets.includes(o))
+      outlets: (activeAreaMap[a] || []).filter(o => displayedOutlets.includes(o))
     })).filter(g => g.outlets.length > 0);
-  }, [localArea, localOutlet, displayedOutlets, lockedOutlet]);
+  }, [localArea, localOutlet, displayedOutlets, lockedOutlet, activeAreaMap]);
 
   // Aggregation of Overtime data for all target outlets
   const outletOvertimeData = useMemo(() => {
     return displayedOutlets.map(outlet => {
       // 1. Resolve staff list for this outlet
       const outletRawData = allOutletsData?.[outlet] || {};
-      const currentMonthData = outletRawData[String(selectedMonth)] || outletRawData[selectedMonth] || {};
-      const prevMonthData = outletRawData[String(prevMonthIdx)] || outletRawData[prevMonthIdx] || {};
+      const currentMonthData = getStrictOutletMonthData(outletRawData, selectedMonth, selectedYear);
+      const prevMonthData = getStrictOutletMonthData(outletRawData, prevMonthIdx, prevYear);
 
       const rootStaffList = Array.isArray(outletRawData.staffList) ? outletRawData.staffList : [];
       const mStaffList = Array.isArray(currentMonthData.staffList) ? currentMonthData.staffList : [];
@@ -203,20 +222,24 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       const dailyOTPrev = prevMonthData.dailyOvertime || {};
       const globalOT = globalData?.dailyOvertime || {};
 
-      // Combine daily overtime
+      // Combine daily overtime normalized to YYYY-MM-DD
       const allDailyOT: Record<string, OvertimeEntry[]> = {};
 
       const mergeOTSource = (source: Record<string, any[]>) => {
         if (!source || typeof source !== 'object') return;
-        Object.entries(source).forEach(([dStr, arr]) => {
+        Object.entries(source).forEach(([rawDate, arr]) => {
           if (!Array.isArray(arr)) return;
+          const parts = parseStrictDateParts(rawDate);
+          if (!parts) return;
+          const dStr = `${parts.year}-${String(parts.monthIdx + 1).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
           if (!allDailyOT[dStr]) allDailyOT[dStr] = [];
           arr.forEach((e: any) => {
             if (!e) return;
             // Check if this overtime belongs to this outlet
             const eOutlet = e.outlet || outlet;
             if (eOutlet === outlet) {
-              allDailyOT[dStr].push(e);
+              const dup = e.id && allDailyOT[dStr].some((ex: any) => ex.id && ex.id === e.id);
+              if (!dup) allDailyOT[dStr].push(e);
             }
           });
         });
@@ -360,27 +383,37 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       const utilization = budgetPay > 0 ? (totalPayMTD / budgetPay) * 100 : 0;
       const avgHoursPerStaff = totalOutletStaff > 0 ? totalHoursMTD / totalOutletStaff : 0;
 
-      // Calculate Last Month Overtime for Compare Last Month
+      // Calculate Last Month Overtime for Compare Last Month (strict previous cut-off range)
       let lmHours = 0;
       let lmPay = 0;
-      const prevOutletData = (allOutletsData[outlet]?.[prevMonthIdx]) || (allOutletsData[outlet]?.[String(prevMonthIdx)]);
-      if (prevOutletData) {
-        const lmDailyOT = prevOutletData.dailyOvertime || {};
-        Object.values(lmDailyOT).forEach((entries: any) => {
-          if (Array.isArray(entries)) {
-            entries.forEach((e: any) => {
-              if (!e) return;
-              const normD = normalizeDivision(e.division);
-              if (activeDivision === 'ALL' || normD === activeDivision) {
-                const h = Number(e.overtimeHours) || Number(e.hours) || 0;
-                const p = Number(e.overtimePay) || (h * otSettings.ratePerHour);
-                lmHours += h;
-                lmPay += p;
-              }
-            });
-          }
-        });
-      }
+      const prevPrevMonthIdx = prevMonthIdx === 0 ? 11 : prevMonthIdx - 1;
+      const prevPrevYear = prevMonthIdx === 0 ? prevYear - 1 : prevYear;
+      const prevCutStart = `${prevPrevYear}-${String(prevPrevMonthIdx + 1).padStart(2, '0')}-26`;
+      const prevCutEnd = `${prevMonthKey}-25`;
+      const prevPrevData = getStrictOutletMonthData(outletRawData, prevPrevMonthIdx, prevPrevYear);
+      const lmDailyOT = {
+        ...(outletRawData.dailyOvertime || {}),
+        ...(prevPrevData.dailyOvertime || {}),
+        ...(prevMonthData.dailyOvertime || {})
+      };
+      Object.entries(lmDailyOT).forEach(([rawDate, entries]: [string, any]) => {
+        const parts = parseStrictDateParts(rawDate);
+        if (!parts) return;
+        const normDate = `${parts.year}-${String(parts.monthIdx + 1).padStart(2, '0')}-${String(parts.day).padStart(2, '0')}`;
+        if (normDate < prevCutStart || normDate > prevCutEnd) return;
+        if (Array.isArray(entries)) {
+          entries.forEach((e: any) => {
+            if (!e) return;
+            const normD = normalizeDivision(e.division);
+            if (activeDivision === 'ALL' || normD === activeDivision) {
+              const h = Number(e.overtimeHours) || Number(e.hours) || 0;
+              const p = Number(e.overtimePay) || (h * otSettings.ratePerHour);
+              lmHours += h;
+              lmPay += p;
+            }
+          });
+        }
+      });
       const varHours = totalHoursMTD - lmHours;
       const varPay = totalPayMTD - lmPay;
       const varHoursPct = lmHours > 0 ? (varHours / lmHours) * 100 : 0;
@@ -980,12 +1013,12 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
           {!isOutletLocked ? (
             <div className="flex flex-wrap items-center gap-2">
               <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
-              {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+              {['ALL', ...Object.keys(activeAreaMap)].map(area => (
                 <button
                   key={area}
                   onClick={() => {
                     setLocalArea(area);
-                    if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
+                    if (area !== 'ALL' && localOutlet && !activeAreaMap[area]?.includes(localOutlet as Outlet) && getAreaForOutlet(localOutlet) !== area) {
                       setLocalOutlet('');
                     }
                   }}

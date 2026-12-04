@@ -1,15 +1,14 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, QAData } from '../types';
 import { 
-  OUTLETS, 
-  REGIONAL_AREAS, 
   getAreaForOutlet, 
-  QA_PASSING_TIERS, 
   getQaScoreTier,
   getActiveOutletNames,
   getActiveRegionalAreas,
   findOutletData,
-  getOutletMonthData
+  getStrictOutletMonthData,
+  isOutletInactive,
+  isDateInPeriod
 } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -35,6 +34,7 @@ type QuarterType = 'Q1' | 'Q2' | 'Q3' | 'Q4' | 'ROLLING';
 
 interface OutletMonthlyQAResult {
   monthIdx: number;
+  year: number;
   monthName: string;
   kitchenAvg: number;
   barAvg: number;
@@ -81,49 +81,73 @@ export const RegionalQARecapTable: React.FC<Props> = ({
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeDivView, setActiveDivView] = useState<'ALL' | 'BAR' | 'KITCHEN' | 'SERVICE'>('ALL');
   const [selectedOutletForAuditModal, setSelectedOutletForAuditModal] = useState<OutletQuarterlyQARow | null>(null);
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
 
   // Sync if props change
   React.useEffect(() => {
     if (!lockedOutlet && selectedArea) setActiveAreaFilter(selectedArea);
   }, [selectedArea, lockedOutlet]);
 
-  // Determine the 3 month indices
-  const quarterMonthIndices = useMemo(() => {
-    if (qaQuarter === 'Q1') return [0, 1, 2];
-    if (qaQuarter === 'Q2') return [3, 4, 5];
-    if (qaQuarter === 'Q3') return [6, 7, 8];
-    if (qaQuarter === 'Q4') return [9, 10, 11];
-    // ROLLING: 3 consecutive months ending in selectedMonth
-    const cur = selectedMonth;
-    const m1 = (cur - 2 + 12) % 12;
-    const m2 = (cur - 1 + 12) % 12;
-    const m3 = cur;
-    return [m1, m2, m3];
-  }, [qaQuarter, selectedMonth]);
+  // Determine the 3 month/year pairs
+  const quarterMonthSpecs = useMemo(() => {
+    if (qaQuarter === 'Q1') return [0, 1, 2].map(m => ({ monthIdx: m, year: qaYear }));
+    if (qaQuarter === 'Q2') return [3, 4, 5].map(m => ({ monthIdx: m, year: qaYear }));
+    if (qaQuarter === 'Q3') return [6, 7, 8].map(m => ({ monthIdx: m, year: qaYear }));
+    if (qaQuarter === 'Q4') return [9, 10, 11].map(m => ({ monthIdx: m, year: qaYear }));
+    // ROLLING: 3 consecutive months ending in selectedMonth of qaYear (handle Jan/Feb crossover)
+    const specs: { monthIdx: number; year: number }[] = [];
+    for (let offset = -2; offset <= 0; offset++) {
+      let m = selectedMonth + offset;
+      let y = qaYear;
+      if (m < 0) {
+        m += 12;
+        y -= 1;
+      }
+      specs.push({ monthIdx: m, year: y });
+    }
+    return specs;
+  }, [qaQuarter, selectedMonth, qaYear]);
+
+  const quarterMonthIndices = useMemo(() => quarterMonthSpecs.map(s => s.monthIdx), [quarterMonthSpecs]);
 
   const quarterLabel = useMemo(() => {
     if (qaQuarter === 'Q1') return `Kuartal 1 (Jan - Mar ${qaYear})`;
     if (qaQuarter === 'Q2') return `Kuartal 2 (Apr - Jun ${qaYear})`;
     if (qaQuarter === 'Q3') return `Kuartal 3 (Jul - Sep ${qaYear})`;
     if (qaQuarter === 'Q4') return `Kuartal 4 (Okt - Des ${qaYear})`;
-    return `Rolling 3 Bulan (${MONTH_NAMES[quarterMonthIndices[0]]} - ${MONTH_NAMES[quarterMonthIndices[2]]} ${qaYear})`;
-  }, [qaQuarter, qaYear, quarterMonthIndices]);
+    const first = quarterMonthSpecs[0];
+    const last = quarterMonthSpecs[2];
+    const firstLabel = first.year !== last.year ? `${MONTH_NAMES[first.monthIdx]} ${first.year}` : MONTH_NAMES[first.monthIdx];
+    return `Rolling 3 Bulan (${firstLabel} - ${MONTH_NAMES[last.monthIdx]} ${last.year})`;
+  }, [qaQuarter, qaYear, quarterMonthSpecs]);
+
+  const activeAreas = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
 
   // Target outlets list
   const targetOutlets = useMemo(() => {
     if (lockedOutlet) {
-      return [lockedOutlet];
+      return (isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted) ? [] : [lockedOutlet];
     }
-    const activeNames = getActiveOutletNames();
-    const activeAreas = getActiveRegionalAreas(activeNames);
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+    const areasMap = getActiveRegionalAreas(activeNames);
     let list = [...activeNames];
     if (selectedOutlet && selectedOutlet !== 'ALL') {
       list = list.filter(o => o === selectedOutlet);
-    } else if (activeAreaFilter !== 'ALL' && activeAreas[activeAreaFilter]) {
-      list = activeAreas[activeAreaFilter];
+    } else if (activeAreaFilter !== 'ALL' && areasMap[activeAreaFilter]) {
+      list = areasMap[activeAreaFilter];
     }
     return list;
-  }, [selectedOutlet, activeAreaFilter, lockedOutlet]);
+  }, [selectedOutlet, activeAreaFilter, lockedOutlet, allOutletsData, outletConfigVersion]);
 
   // Compute QA data for every outlet
   const outletQARecords = useMemo<OutletQuarterlyQARow[]>(() => {
@@ -131,20 +155,21 @@ export const RegionalQARecapTable: React.FC<Props> = ({
       const area = getAreaForOutlet(outletName) || 'JAKARTA';
       const outletRawData = findOutletData(allOutletsData, outletName) || {};
 
-      const monthsResult: OutletMonthlyQAResult[] = quarterMonthIndices.map(mIdx => {
-        const monthPrefix = `${qaYear}-${String(mIdx + 1).padStart(2, '0')}`;
+      const monthsResult: OutletMonthlyQAResult[] = quarterMonthSpecs.map(spec => {
+        const mIdx = spec.monthIdx;
+        const targetYear = spec.year;
         const auditsMap: Record<string, QAData> = {};
 
         // 1. From allOutletsData[outletName]
-        const mData = getOutletMonthData(outletRawData, mIdx, qaYear) || {};
+        const mData = getStrictOutletMonthData(outletRawData, mIdx, targetYear);
         if (mData?.dailyQA) {
           Object.entries(mData.dailyQA).forEach(([d, q]) => {
-            if (d.startsWith(monthPrefix) && q) auditsMap[d] = q as QAData;
+            if (isDateInPeriod(d, targetYear, mIdx) && q) auditsMap[d] = q as QAData;
           });
         }
         if (outletRawData.dailyQA) {
           Object.entries(outletRawData.dailyQA).forEach(([d, q]) => {
-            if (d.startsWith(monthPrefix) && q) auditsMap[d] = q as QAData;
+            if (isDateInPeriod(d, targetYear, mIdx) && q) auditsMap[d] = q as QAData;
           });
         }
 
@@ -152,7 +177,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         if (globalData && (globalData.outlet === outletName || (!selectedOutlet && !lockedOutlet))) {
           if (globalData.dailyQA) {
             Object.entries(globalData.dailyQA).forEach(([d, q]) => {
-              if (d.startsWith(monthPrefix) && q) auditsMap[d] = q as QAData;
+              if (isDateInPeriod(d, targetYear, mIdx) && q) auditsMap[d] = q as QAData;
             });
           }
         }
@@ -204,6 +229,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
 
         return {
           monthIdx: mIdx,
+          year: targetYear,
           monthName: MONTH_NAMES[mIdx],
           kitchenAvg,
           barAvg,
@@ -250,22 +276,24 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         totalAuditsCount
       };
     });
-  }, [targetOutlets, allOutletsData, globalData, quarterMonthIndices, qaYear, selectedOutlet, lockedOutlet]);
+  }, [targetOutlets, allOutletsData, globalData, quarterMonthSpecs, selectedOutlet, lockedOutlet]);
 
   // Group outlets by area
   const areaGroups = useMemo(() => {
     if (lockedOutlet) {
-      return [{ areaName: getAreaForOutlet(lockedOutlet) || 'JAKARTA', rows: outletQARecords }];
+      return outletQARecords.length > 0
+        ? [{ areaName: getAreaForOutlet(lockedOutlet) || 'JAKARTA', rows: outletQARecords }]
+        : [];
     }
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
-    if (activeAreaFilter !== 'ALL' && REGIONAL_AREAS[activeAreaFilter]) {
+    const areas = Object.keys(activeAreas);
+    if (activeAreaFilter !== 'ALL' && activeAreas[activeAreaFilter]) {
       return [{ areaName: activeAreaFilter, rows: outletQARecords.filter(r => r.area === activeAreaFilter) }];
     }
     return areas.map(a => ({
       areaName: a,
       rows: outletQARecords.filter(r => r.area === a)
     })).filter(g => g.rows.length > 0);
-  }, [outletQARecords, activeAreaFilter, lockedOutlet]);
+  }, [outletQARecords, activeAreaFilter, lockedOutlet, activeAreas]);
 
   // Overall Regional Summary KPI
   const regionalSummary = useMemo(() => {
@@ -319,7 +347,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
     subCell.alignment = { horizontal: 'center', vertical: 'middle' };
 
     // Header Rows
-    const mNames = quarterMonthIndices.map(i => MONTH_NAMES[i]);
+    const mNames = quarterMonthSpecs.map(s => `${MONTH_NAMES[s.monthIdx]} ${s.year}`);
     ws.addRow([]);
     const headerRow1 = ws.addRow([
       'NO', 'AREA', 'OUTLET',
@@ -526,9 +554,9 @@ export const RegionalQARecapTable: React.FC<Props> = ({
                   className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-amber-500"
                 >
                   <option value="ALL">🌐 SEMUA AREA</option>
-                  <option value="JAKARTA">📍 JAKARTA</option>
-                  <option value="TANGGERANG">📍 TANGGERANG</option>
-                  <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+                  {Object.keys(activeAreas).map(aKey => (
+                    <option key={aKey} value={aKey}>📍 {aKey}</option>
+                  ))}
                 </select>
               </div>
 
@@ -690,17 +718,17 @@ export const RegionalQARecapTable: React.FC<Props> = ({
 
                 {/* BULAN 1 */}
                 <th colSpan={activeDivView === 'ALL' ? 4 : 2} className="py-2 px-3 text-center bg-indigo-950/40 border-l border-white/10 text-indigo-300">
-                  {MONTH_NAMES[quarterMonthIndices[0]]} {qaYear}
+                  {MONTH_NAMES[quarterMonthSpecs[0].monthIdx]} {quarterMonthSpecs[0].year}
                 </th>
 
                 {/* BULAN 2 */}
                 <th colSpan={activeDivView === 'ALL' ? 4 : 2} className="py-2 px-3 text-center bg-purple-950/40 border-l border-white/10 text-purple-300">
-                  {MONTH_NAMES[quarterMonthIndices[1]]} {qaYear}
+                  {MONTH_NAMES[quarterMonthSpecs[1].monthIdx]} {quarterMonthSpecs[1].year}
                 </th>
 
                 {/* BULAN 3 */}
                 <th colSpan={activeDivView === 'ALL' ? 4 : 2} className="py-2 px-3 text-center bg-cyan-950/40 border-l border-white/10 text-cyan-300">
-                  {MONTH_NAMES[quarterMonthIndices[2]]} {qaYear}
+                  {MONTH_NAMES[quarterMonthSpecs[2].monthIdx]} {quarterMonthSpecs[2].year}
                 </th>
 
                 {/* HASIL AKHIR POINT RATA-RATA 3 BULAN */}
@@ -1060,7 +1088,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
               {selectedOutletForAuditModal.months.map(m => (
                 <div key={m.monthIdx} className="bg-slate-950/60 p-4 rounded-2xl border border-white/5 space-y-2">
                   <div className="flex items-center justify-between">
-                    <h4 className="text-sm font-black text-white uppercase">{m.monthName} {qaYear}</h4>
+                    <h4 className="text-sm font-black text-white uppercase">{m.monthName} {m.year}</h4>
                     <span className="text-xs font-bold text-amber-300 bg-amber-500/10 px-2 py-0.5 rounded">
                       Rata2: {m.overallAvg}% ({m.auditCount} Audit)
                     </span>

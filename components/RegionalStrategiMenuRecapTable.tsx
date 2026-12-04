@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { getStoredStrategyCatalog, DEFAULT_STRATEGY_MENU_CATALOG, getActiveOutletNames, getAreaForOutlet, MONTHS } from '../constants';
+import { getStoredStrategyCatalog, getActiveOutletNames, getAreaForOutlet, MONTHS, isOutletInactive, isDateInPeriod, getStrictOutletMonthData } from '../constants';
 import { StrategyMenuItem } from '../types';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -33,6 +33,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
   const [catalog, setCatalog] = useState<StrategyMenuItem[]>(() => getStoredStrategyCatalog());
   const [searchOutlet, setSearchOutlet] = useState('');
   const [filterShift, setFilterShift] = useState<'ALL' | 'LUNCH' | 'DINNER'>('ALL');
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
 
   const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTHS[selectedMonth];
@@ -42,7 +43,10 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
     const handleCatalogEvent = (e: any) => {
       if (Array.isArray(e?.detail)) setCatalog(e.detail);
     };
+    const handleConfigChange = () => setOutletConfigVersion(v => v + 1);
     window.addEventListener('appStrategyCatalogChanged', handleCatalogEvent);
+    window.addEventListener('appOutletConfigsChanged', handleConfigChange);
+    window.addEventListener('appOutletDeleted', handleConfigChange);
 
     const fetchCatalog = async () => {
       try {
@@ -61,13 +65,17 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
 
     return () => {
       window.removeEventListener('appStrategyCatalogChanged', handleCatalogEvent);
+      window.removeEventListener('appOutletConfigsChanged', handleConfigChange);
+      window.removeEventListener('appOutletDeleted', handleConfigChange);
     };
   }, []);
 
   // Filter outlets by area and search
   const targetOutlets = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet];
-    let list = getActiveOutletNames();
+    if (lockedOutlet) {
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
+    }
+    let list = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
     if (selectedArea && selectedArea !== 'ALL') {
       list = list.filter(o => getAreaForOutlet(o) === selectedArea);
     }
@@ -78,15 +86,20 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
       list = list.filter(o => o.toLowerCase().includes(searchOutlet.toLowerCase()));
     }
     return list;
-  }, [selectedArea, selectedOutlet, searchOutlet, lockedOutlet]);
+  }, [selectedArea, selectedOutlet, searchOutlet, lockedOutlet, outletConfigVersion, allOutletsData]);
 
   // Aggregate strategy performance per outlet
   const outletSummaries = useMemo(() => {
     return targetOutlets.map(outletName => {
       const outletRoot = allOutletsData?.[outletName] || {};
-      const mData = outletRoot[String(selectedMonth)] || outletRoot[selectedMonth] || {};
-      const dailyStrategy = mData.dailyStrategy || outletRoot.dailyStrategy || {};
-      const dailyRecording = mData.dailyRecording || outletRoot.dailyRecording || mData.sales?.dailyRecording || outletRoot.sales?.dailyRecording || {};
+      const mData = getStrictOutletMonthData(outletRoot, selectedMonth, selectedYear);
+      const dailyStrategy = { ...(outletRoot.dailyStrategy || {}), ...(mData.dailyStrategy || {}) };
+      const dailyRecording = {
+        ...(outletRoot.dailyRecording || {}),
+        ...(outletRoot.sales?.dailyRecording || {}),
+        ...(mData.dailyRecording || {}),
+        ...(mData.sales?.dailyRecording || {})
+      };
 
       let tgtPenLunch = 0;
       let tgtPerLunch = 0;
@@ -101,7 +114,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
       let daysCount = 0;
 
       Object.entries(dailyStrategy).forEach(([dateStr, rec]: [string, any]) => {
-        if (!dateStr.startsWith(monthStr)) return;
+        if (!isDateInPeriod(dateStr, selectedYear, selectedMonth)) return;
         if (!rec) return;
 
         daysCount++;
@@ -119,7 +132,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
       // Total Kasir / POS from dailyRecording
       let totalKasirRev = 0;
       Object.entries(dailyRecording).forEach(([dateStr, rec]: [string, any]) => {
-        if (!dateStr.startsWith(monthStr)) return;
+        if (!isDateInPeriod(dateStr, selectedYear, selectedMonth)) return;
         const l = Number(rec?.lunchRevenue) || 0;
         const d = Number(rec?.dinnerRevenue) || 0;
         const t = (l + d) > 0 ? (l + d) : (Number(rec?.revenue) || 0);
@@ -183,7 +196,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
         menuContribPct
       };
     });
-  }, [targetOutlets, allOutletsData, selectedMonth, monthStr]);
+  }, [targetOutlets, allOutletsData, selectedMonth, selectedYear, monthStr]);
 
   // Grand Totals across all outlets
   const grandTotals = useMemo(() => {
@@ -257,11 +270,11 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
 
     targetOutlets.forEach(outletName => {
       const outletRoot = allOutletsData?.[outletName] || {};
-      const mData = outletRoot[String(selectedMonth)] || outletRoot[selectedMonth] || {};
-      const dailyStrategy = mData.dailyStrategy || outletRoot.dailyStrategy || {};
+      const mData = getStrictOutletMonthData(outletRoot, selectedMonth, selectedYear);
+      const dailyStrategy = { ...(outletRoot.dailyStrategy || {}), ...(mData.dailyStrategy || {}) };
 
       Object.entries(dailyStrategy).forEach(([dateStr, rec]: [string, any]) => {
-        if (!dateStr.startsWith(monthStr)) return;
+        if (!isDateInPeriod(dateStr, selectedYear, selectedMonth)) return;
         if (!rec) return;
 
         // Check lunch items
@@ -297,7 +310,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
     });
 
     return Array.from(itemMap.values()).sort((a, b) => b.totalRev - a.totalRev);
-  }, [catalog, targetOutlets, allOutletsData, selectedMonth, monthStr]);
+  }, [catalog, targetOutlets, allOutletsData, selectedMonth, selectedYear, monthStr]);
 
   // Export to Excel
   const handleExportExcel = async () => {
@@ -425,7 +438,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
           <p className="text-xs text-slate-400 mt-0.5">
             {isOutletLocked
               ? `Pencapaian target revenue menu strategi outlet ${lockedOutlet} (${monthName} ${selectedYear})`
-              : `Konsolidasi pencapaian target revenue menu strategi seluruh outlet (${monthName} {selectedYear})`}
+              : `Konsolidasi pencapaian target revenue menu strategi seluruh outlet (${monthName} ${selectedYear})`}
           </p>
         </div>
 

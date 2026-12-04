@@ -1,6 +1,6 @@
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import { AppState, LedgerItem, Outlet } from '../types';
-import { OUTLETS, INITIAL_STATE, ORDER_SCHEDULES_BY_AREA, getOrderScheduleForOutlet, isOrderDayForOutlet } from '../constants';
+import { INITIAL_STATE, ORDER_SCHEDULES_BY_AREA, getOrderScheduleForOutlet, isOrderDayForOutlet, getActiveOutletNames, isOutletInactive, findOutletData } from '../constants';
 import ShareActions from './ShareActions';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -91,6 +91,33 @@ export const MainStoreKitchenModule: React.FC<Props> = ({
 
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const handleCfg = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfg);
+    window.addEventListener('appOutletDeleted', handleCfg);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfg);
+      window.removeEventListener('appOutletDeleted', handleCfg);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return getActiveOutletNames().filter(o => {
+      const oData = findOutletData(allMonthlyData, o);
+      return !isOutletInactive(o) && !(oData as any)?.isDeleted;
+    });
+  }, [outletConfigVersion, allMonthlyData]);
 
   const isOutletLocked = Boolean(lockedOutlet);
   const propSelectedOutlet = lockedOutlet || rawPropSelectedOutlet;
@@ -502,9 +529,9 @@ export const MainStoreKitchenModule: React.FC<Props> = ({
   const targetOutlets = useMemo(() => {
     if (lockedOutlet) return [lockedOutlet as Outlet];
     return isRegionalView
-      ? (activeOutlet === 'ALL' || !activeOutlet ? OUTLETS : [activeOutlet as Outlet])
+      ? (activeOutlet === 'ALL' || !activeOutlet ? activeOutletsList as Outlet[] : [activeOutlet as Outlet])
       : [activeOutlet as Outlet];
-  }, [lockedOutlet, isRegionalView, activeOutlet]);
+  }, [lockedOutlet, isRegionalView, activeOutlet, activeOutletsList]);
 
   // Aggregate Data
   const {
@@ -977,7 +1004,7 @@ export const MainStoreKitchenModule: React.FC<Props> = ({
       sheet.addRow([`Total Combined: Rp ${totalCombinedSpend.toLocaleString('id-ID', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`]);
       sheet.addRow([]);
 
-      const pivotCols = lockedOutlet ? [lockedOutlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet]);
+      const pivotCols = lockedOutlet ? [lockedOutlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? activeOutletsList : [activeOutlet]);
       sheet.addRow(['No', 'Nama Item', 'Divisi Sumber', 'Total Qty', 'Harga Rata-rata (Rp)', 'Min Harga (Rp)', 'Max Harga (Rp)', 'Total Belanja (Rp)', '% Kontribusi', ...pivotCols.map(o => `Spend ${o}`)]);
 
       filteredMatrixItems.forEach((it, idx) => {
@@ -1162,7 +1189,7 @@ export const MainStoreKitchenModule: React.FC<Props> = ({
           >
             Semua Outlet (Regional)
           </button>
-          {OUTLETS.map(outlet => (
+          {activeOutletsList.map(outlet => (
             <button
               key={outlet}
               onClick={() => setActiveOutlet(outlet)}
@@ -1964,7 +1991,7 @@ export const MainStoreKitchenModule: React.FC<Props> = ({
           /* OUTLET PIVOT VIEW */
           <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/80">
             {(() => {
-              const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet]);
+              const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? activeOutletsList as Outlet[] : [activeOutlet as Outlet]);
               return (
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>

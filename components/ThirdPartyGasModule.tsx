@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { AppState, LedgerItem, Outlet } from '../types';
-import { OUTLETS } from '../constants';
+import { getActiveOutletNames, isOutletInactive, findOutletData } from '../constants';
 import BelanjaFullTanggalRecapTable, { RecapColumnDef, DayDetailItem } from './BelanjaFullTanggalRecapTable';
 import FeatureSubmitSyncButton from './FeatureSubmitSyncButton';
 
@@ -50,6 +50,33 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
   });
 
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  useEffect(() => {
+    const handleCfg = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfg);
+    window.addEventListener('appOutletDeleted', handleCfg);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfg);
+      window.removeEventListener('appOutletDeleted', handleCfg);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (filters?.month !== undefined && !isNaN(Number(filters.month))) {
+      setSelectedMonth(Number(filters.month));
+    }
+    if (filters?.year !== undefined && !isNaN(Number(filters.year))) {
+      setSelectedYear(Number(filters.year));
+    }
+  }, [filters?.month, filters?.year]);
+
+  const activeOutletsList = useMemo(() => {
+    return getActiveOutletNames().filter(o => {
+      const oData = findOutletData(allMonthlyData, o);
+      return !isOutletInactive(o) && !(oData as any)?.isDeleted;
+    });
+  }, [outletConfigVersion, allMonthlyData]);
 
   // Outlet handling: In outlet dashboard, STRICTLY lock to this outlet
   const defaultOutlet = isOutletLocked
@@ -77,8 +104,8 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
     if (!isRegionalView) {
       return [activeOutlet as Outlet];
     }
-    return (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet];
-  }, [lockedOutlet, isRegionalView, activeOutlet]);
+    return (activeOutlet === 'ALL' || !activeOutlet) ? activeOutletsList as Outlet[] : [activeOutlet as Outlet];
+  }, [lockedOutlet, isRegionalView, activeOutlet, activeOutletsList]);
 
   // State resolver for each outlet and month
   const getOutletMonthState = (outletName: string, mIdx = selectedMonth, yNum = selectedYear): AppState => {
@@ -470,7 +497,7 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
               className="bg-slate-950 text-amber-300 text-xs font-bold px-3 py-2 rounded-xl border border-white/10 focus:outline-none focus:border-amber-500"
             >
               <option value="ALL">SEMUA OUTLET (REGIONAL)</option>
-              {OUTLETS.map(o => (
+              {activeOutletsList.map(o => (
                 <option key={o} value={o}>{o}</option>
               ))}
             </select>

@@ -4,7 +4,8 @@ import {
   getActiveOutletNames, 
   MONTHS, 
   getActiveRegionalAreas,
-  getAreaForOutlet
+  getAreaForOutlet,
+  isOutletInactive
 } from '../constants';
 import { 
   buildSingleOutletWaReport, 
@@ -47,6 +48,17 @@ export const RegionalWaReportModal: React.FC<Props> = ({
   const [selectedOutlet, setSelectedOutlet] = useState<string>(lockedOutlet || initialSelectedOutlet || 'SH CIPETE');
   const [selectedArea, setSelectedArea] = useState<string>(lockedOutlet ? (getAreaForOutlet(lockedOutlet) || initialSelectedArea || 'JAKARTA') : (initialSelectedArea || 'JAKARTA'));
   const [isCopied, setIsCopied] = useState<boolean>(false);
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (isOutletLocked && lockedOutlet) {
@@ -58,27 +70,33 @@ export const RegionalWaReportModal: React.FC<Props> = ({
     }
   }, [initialScope, isOpen, isOutletLocked, lockedOutlet]);
 
-  const activeRegionalAreas = useMemo(() => getActiveRegionalAreas(), []);
+  const activeRegionalAreas = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
 
   const activeOutlets = useMemo(() => {
+    if (isOutletLocked && lockedOutlet) {
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
+    }
     const fromConfig = getActiveOutletNames();
     const fromData = Object.keys(allOutletsData || {});
     const combined = Array.from(new Set([...fromConfig, ...fromData]));
     return combined.filter(name => {
+      if (isOutletInactive(name)) return false;
       const d = allOutletsData?.[name];
       return !d || !d.isDeleted;
     });
-  }, [allOutletsData]);
+  }, [allOutletsData, outletConfigVersion, isOutletLocked, lockedOutlet]);
 
   React.useEffect(() => {
     if (isOutletLocked && lockedOutlet) {
-      setSelectedOutlet(lockedOutlet);
+      setSelectedOutlet(isOutletInactive(lockedOutlet) ? '' : lockedOutlet);
       return;
     }
     if (initialSelectedOutlet && activeOutlets.includes(initialSelectedOutlet)) {
       setSelectedOutlet(initialSelectedOutlet);
     } else if (activeOutlets.length > 0 && !activeOutlets.includes(selectedOutlet)) {
       setSelectedOutlet(activeOutlets[0]);
+    } else if (activeOutlets.length === 0) {
+      setSelectedOutlet('');
     }
   }, [initialSelectedOutlet, activeOutlets, isOutletLocked, lockedOutlet]);
 
@@ -91,7 +109,8 @@ export const RegionalWaReportModal: React.FC<Props> = ({
   // Generate full text based on scope and period
   const generatedReportText = useMemo(() => {
     if (reportScope === 'SELECTED') {
-      const outlet = selectedOutlet || activeOutlets[0] || 'SH CIPETE';
+      const outlet = (selectedOutlet && !isOutletInactive(selectedOutlet) ? selectedOutlet : activeOutlets[0]) || '';
+      if (!outlet) return '_Tidak ada outlet aktif yang tersedia._';
       const area = getAreaForOutlet(outlet) || selectedArea || 'JAKARTA';
       return buildSingleOutletWaReport(
         outlet,

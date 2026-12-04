@@ -34,7 +34,7 @@ import { RegionalStrategiMenuRecapTable } from './RegionalStrategiMenuRecapTable
 import { RegionalCogsRecapTable } from './RegionalCogsRecapTable';
 import RegionalVoidBillRecapTable from './RegionalVoidBillRecapTable';
 import { buildAggregatedGlobalData } from '../lib/aggregators';
-import { OUTLETS, REGIONAL_AREAS, getAreaForOutlet, QA_PASSING_SCORES, OT_RATE, INITIAL_STATE, ORDER_SCHEDULES_BY_AREA, getOrderScheduleForOutlet, getStoredOtBudgetSettings, getActiveOutletNames, getActiveRegionalAreas, getActiveOutletConfigs } from '../constants';
+import { getAreaForOutlet, QA_PASSING_SCORES, OT_RATE, INITIAL_STATE, ORDER_SCHEDULES_BY_AREA, getOrderScheduleForOutlet, getStoredOtBudgetSettings, getActiveOutletNames, getActiveRegionalAreas, getActiveOutletConfigs, isOutletInactive, isDateInPeriod, getStrictOutletMonthData, parseStrictDateParts, calcQAScore, QA_SERVICE_SUBJECTS, extractAllGSIEntries } from '../constants';
 import RegionalWaReportModal from './RegionalWaReportModal';
 import { WaReportScope, WaReportPeriod, generateRegionalWaReport } from '../lib/regionalWaReport';
 import { motion, AnimatePresence } from 'motion/react';
@@ -62,29 +62,52 @@ interface TabProps {
   onSelectOutlet?: (outlet: string) => void;
   selectedArea?: string;
   onSelectArea?: (area: string) => void;
+  activeOutletConfigs?: OutletConfig[];
 }
 
 const MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
 
 const getGoogleRatingAtMonth = (data: Record<string, any>, outletId: string, monthIdx: number, selectedYear: number) => {
-  const outletData = data[outletId] || {};
-  const mData = outletData[String(monthIdx)];
-  
+  const outletData = data?.[outletId] || {};
+  const mData = getStrictOutletMonthData(outletData, monthIdx, selectedYear);
+  const monthKey = `${selectedYear}-${String(monthIdx + 1).padStart(2, '0')}`;
+
   const emptyStars = { s1: 0, s2: 0, s3: 0, s4: 0, s5: 0 };
-  if (!mData || !mData.dailyGoogleReview) return { rating: 0, count: 0, stars: emptyStars };
+  const dailyMap: Record<string, any> = {
+    ...(outletData.dailyGoogleReview || {}),
+    ...(mData.dailyGoogleReview || {}),
+  };
 
   let s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0;
-  
-  Object.values(mData.dailyGoogleReview).forEach((review: any) => {
-    s1 += review.stars1 || 0;
-    s2 += review.stars2 || 0;
-    s3 += review.stars3 || 0;
-    s4 += review.stars4 || 0;
-    s5 += review.stars5 || 0;
+
+  Object.entries(dailyMap).forEach(([dateStr, review]: [string, any]) => {
+    if (!review || !isDateInPeriod(dateStr, selectedYear, monthIdx)) return;
+    s1 += Number(review.stars1) || 0;
+    s2 += Number(review.stars2) || 0;
+    s3 += Number(review.stars3) || 0;
+    s4 += Number(review.stars4) || 0;
+    s5 += Number(review.stars5) || 0;
   });
 
-  const total = s1 + s2 + s3 + s4 + s5;
-  const rating = total === 0 ? 0 : ((s1 * 1) + (s2 * 2) + (s3 * 3) + (s4 * 4) + (s5 * 5)) / total;
+  let total = s1 + s2 + s3 + s4 + s5;
+  if (total === 0) {
+    const scopedSnapshot =
+      mData.googleReviews?.[monthKey] ||
+      outletData.googleReviews?.[monthKey] ||
+      (mData.googleReview?.periodKey === monthKey ? mData.googleReview : null) ||
+      (outletData.googleReview?.periodKey === monthKey ? outletData.googleReview : null);
+    if (scopedSnapshot) {
+      s1 = Number(scopedSnapshot.stars1) || 0;
+      s2 = Number(scopedSnapshot.stars2) || 0;
+      s3 = Number(scopedSnapshot.stars3) || 0;
+      s4 = Number(scopedSnapshot.stars4) || 0;
+      s5 = Number(scopedSnapshot.stars5) || 0;
+      total = s1 + s2 + s3 + s4 + s5;
+    }
+  }
+
+  if (total === 0) return { rating: 0, count: 0, stars: emptyStars };
+  const rating = ((s1 * 1) + (s2 * 2) + (s3 * 3) + (s4 * 4) + (s5 * 5)) / total;
   return { rating, count: total, stars: { s1, s2, s3, s4, s5 } };
 };
 
@@ -92,27 +115,34 @@ const ConsolidatedOverviewTab: React.FC<TabProps> = (props) => {
   return <RegionalSummaryDashboard {...props} />;
 };
 
-const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, selectedOutlet, selectedArea, lockedOutlet }) => {
+const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, selectedOutlet, selectedArea, lockedOutlet, activeOutletConfigs }) => {
   const [revenueSubTab, setRevenueSubTab] = useState<'MATRIX' | 'SUMMARY' | 'ALL'>('MATRIX');
   const effectiveOutlet = lockedOutlet || selectedOutlet;
 
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(data || {})])).filter(o => !data?.[o]?.isDeleted);
+    const activeNames = Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
     const activeAreas = getActiveRegionalAreas(activeNames);
     if (selectedArea && selectedArea !== 'ALL' && activeAreas[selectedArea]) {
       return activeAreas[selectedArea];
     }
     return activeNames;
-  }, [effectiveOutlet, selectedArea, data]);
+  }, [effectiveOutlet, selectedArea, data, activeOutletConfigs]);
 
   const areaGroups = useMemo(() => {
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(data || {})])).filter(o => !data?.[o]?.isDeleted);
+    const activeNames = Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
     const activeAreas = getActiveRegionalAreas(activeNames);
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
+    const areas = Object.keys(activeAreas);
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
+      if (isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted) {
+        return [];
+      }
       const area = getAreaForOutlet(effectiveOutlet);
       return [{ areaName: area, outlets: [effectiveOutlet] }];
     }
@@ -124,36 +154,50 @@ const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isP
       areaName: a,
       outlets: activeAreas[a] || []
     })).filter(g => g.outlets.length > 0);
-  }, [effectiveOutlet, selectedArea, data]);
+  }, [effectiveOutlet, selectedArea, data, activeOutletConfigs]);
 
   const revenueAggregation = useMemo(() => {
     const stats: Record<string, any> = {};
     const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
     const lastMonthDate = new Date(selectedYear, selectedMonth - 1, 1);
-    const lastMonthStr = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
+    const lastMonthIdx = lastMonthDate.getMonth();
+    const lastMonthYear = lastMonthDate.getFullYear();
 
     displayedOutlets.forEach(outlet => {
       const outletMonths = (data && (data as any)[outlet]) || {};
-      const currentMonth = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || outletMonths.monthlyData?.[String(selectedMonth)] || {};
-      const sales = currentMonth.sales || outletMonths.sales || currentMonth || { dailyRecording: {} };
-      const dailyRec = sales.dailyRecording || currentMonth.dailyRecording || outletMonths.dailyRecording || {};
-      const budget = (sales.monthlyBudgets || {})[monthStr] || sales.budgetRevenue || 0;
-      
+      const currentMonth = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
+      const dailyRec: Record<string, any> = {
+        ...(outletMonths?.sales?.dailyRecording || {}),
+        ...(outletMonths?.dailyRecording || {}),
+        ...(currentMonth?.dailyRecording || {}),
+        ...(currentMonth?.sales?.dailyRecording || {}),
+      };
+      const budget =
+        Number((currentMonth?.sales?.monthlyBudgets || {})[monthStr]) ||
+        Number((outletMonths?.sales?.monthlyBudgets || {})[monthStr]) ||
+        (currentMonth?.sales?.periodKey === monthStr ? Number(currentMonth?.sales?.budgetRevenue) || 0 : 0) ||
+        (!currentMonth?.sales?.periodKey ? Number(currentMonth?.sales?.budgetRevenue) || 0 : 0) ||
+        0;
+
       let mtdRevenue = 0;
-      Object.entries(dailyRec || {}).forEach(([date, d]: [string, any]) => {
-        if (date.startsWith(monthStr)) {
+      Object.entries(dailyRec).forEach(([date, d]: [string, any]) => {
+        if (isDateInPeriod(date, selectedYear, selectedMonth)) {
           mtdRevenue += Number(d?.revenue) || 0;
         }
       });
 
       let lastMonthRevenue = 0;
-      const lastMonthIdx = selectedMonth === 0 ? 11 : selectedMonth - 1;
-      const lastMonthData = outletMonths[String(lastMonthIdx)] || {};
-      const lastMonthSales = lastMonthData.lastMonthSales || lastMonthData.sales || { dailyRecording: {} };
-      
-      Object.entries(lastMonthSales.dailyRecording || {}).forEach(([date, d]: [string, any]) => {
-        if (date.startsWith(lastMonthStr)) {
-          lastMonthRevenue += d?.revenue || 0;
+      const lastMonthData = getStrictOutletMonthData(outletMonths, lastMonthIdx, lastMonthYear);
+      const lastDailyRec: Record<string, any> = {
+        ...(outletMonths?.sales?.dailyRecording || {}),
+        ...(lastMonthData?.lastMonthSales?.dailyRecording || {}),
+        ...(lastMonthData?.sales?.dailyRecording || {}),
+        ...(lastMonthData?.dailyRecording || {}),
+      };
+
+      Object.entries(lastDailyRec).forEach(([date, d]: [string, any]) => {
+        if (isDateInPeriod(date, lastMonthYear, lastMonthIdx)) {
+          lastMonthRevenue += Number(d?.revenue) || 0;
         }
       });
 
@@ -177,55 +221,31 @@ const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isP
         lastUpdated: (data && (data as any)[outlet])?._lastUpdated,
         googleReview: getGoogleRatingAtMonth(data, outlet, selectedMonth, selectedYear),
         qaScore: (() => {
-          const outletMonths = (data && (data as any)[outlet]) || {};
-          const mData = outletMonths[String(selectedMonth)] || {};
-          const dailyQA = mData.dailyQA || {};
+          const dailyQA = {
+            ...(outletMonths?.dailyQA || {}),
+            ...(currentMonth?.dailyQA || {}),
+          };
           let total = 0, count = 0;
           Object.entries(dailyQA).forEach(([date, qa]: [string, any]) => {
-            if (date.startsWith(monthStr) && qa?.service) {
-              const fields = [Number(qa.service.product), Number(qa.service.cleanliness), Number(qa.service.grooming)].filter(v => v > 0);
-              const s = fields.length > 0 ? fields.reduce((a, b) => a + b, 0) / fields.length : 0;
+            if (isDateInPeriod(date, selectedYear, selectedMonth) && qa?.service) {
+              const s = calcQAScore(qa.service, QA_SERVICE_SUBJECTS);
               if (s > 0) {
                 total += s;
                 count++;
               }
             }
           });
-          
-          if (count > 0) return total / count;
-          
-          // Fallback to most recent previous month
-          for (let m = selectedMonth - 1; m >= 0; m--) {
-            const prevMData = outletMonths[String(m)] || {};
-            const prevDailyQA = prevMData.dailyQA || {};
-            let prevTotal = 0, prevCount = 0;
-            const pmStr = `${selectedYear}-${String(m + 1).padStart(2, '0')}`;
-            Object.entries(prevDailyQA).forEach(([date, qa]: [string, any]) => {
-              if (date.startsWith(pmStr) && qa?.service) {
-                const fields = [Number(qa.service.product), Number(qa.service.cleanliness), Number(qa.service.grooming)].filter(v => v > 0);
-                const s = fields.length > 0 ? fields.reduce((a, b) => a + b, 0) / fields.length : 0;
-                if (s > 0) {
-                  prevTotal += s;
-                  prevCount++;
-                }
-              }
-            });
-            if (prevCount > 0) return prevTotal / prevCount;
-          }
-          return 0;
+          return count > 0 ? total / count : 0;
         })(),
         lastMonthQAScore: (() => {
-          const outletMonths = (data && (data as any)[outlet]) || {};
-          const lastMonthDate = new Date(selectedYear, selectedMonth - 1, 1);
-          const lmStr = `${lastMonthDate.getFullYear()}-${String(lastMonthDate.getMonth() + 1).padStart(2, '0')}`;
-          const lmIdx = lastMonthDate.getMonth();
-          const lmData = outletMonths[String(lmIdx)] || {};
-          const dailyQA = lmData.dailyQA || {};
+          const lmDailyQA = {
+            ...(outletMonths?.dailyQA || {}),
+            ...(lastMonthData?.dailyQA || {}),
+          };
           let total = 0, count = 0;
-          Object.entries(dailyQA).forEach(([date, qa]: [string, any]) => {
-            if (date.startsWith(lmStr) && qa?.service) {
-              const fields = [Number(qa.service.product), Number(qa.service.cleanliness), Number(qa.service.grooming)].filter(v => v > 0);
-              const s = fields.length > 0 ? fields.reduce((a, b) => a + b, 0) / fields.length : 0;
+          Object.entries(lmDailyQA).forEach(([date, qa]: [string, any]) => {
+            if (isDateInPeriod(date, lastMonthYear, lastMonthIdx) && qa?.service) {
+              const s = calcQAScore(qa.service, QA_SERVICE_SUBJECTS);
               if (s > 0) {
                 total += s;
                 count++;
@@ -235,18 +255,16 @@ const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isP
           return count > 0 ? total / count : 0;
         })(),
         gsiScore: (() => {
-          const outletMonths = (data && (data as any)[outlet]) || {};
-          const mData = outletMonths[String(selectedMonth)] || {};
-          const dailyGSI: Record<string, GSIRow[]> = mData.dailyGSI || {};
+          const dailyGSI = extractAllGSIEntries(outletMonths);
           let totalPoints = 0;
           let maxPoints = 0;
           Object.entries(dailyGSI).forEach(([date, rows]) => {
-            if (date.startsWith(monthStr) && Array.isArray(rows)) {
+            if (isDateInPeriod(date, selectedYear, selectedMonth) && Array.isArray(rows)) {
               rows.forEach(r => {
-                const excellent = r?.excellent || 0;
-                const good = r?.good || 0;
-                const average = r?.average || 0;
-                const poor = r?.poor || 0;
+                const excellent = Number(r?.excellent) || 0;
+                const good = Number(r?.good) || 0;
+                const average = Number(r?.average) || 0;
+                const poor = Number(r?.poor) || 0;
                 const tot = excellent + good + average + poor;
                 if (tot > 0) {
                   totalPoints += (excellent * 4) + (good * 3) + (average * 2) + (poor * 1);
@@ -732,26 +750,33 @@ const RevenueTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isP
   );
 };
 
-const YTDReportTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet }) => {
+const YTDReportTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const ytdData = useMemo(() => {
     return displayedOutlets.map(outlet => {
       const outletMonths = data[outlet] || {};
       const monthlyStats = MONTHS.map((_, i) => {
-        const monthData = outletMonths[String(i)] || {};
-        const sales = monthData.sales || { dailyRecording: {} };
-        const monthPrefix = `${selectedYear}-${String(i + 1).padStart(2, '0')}`;
+        const monthData = getStrictOutletMonthData(outletMonths, i, selectedYear);
+        const dailyRec: Record<string, any> = {
+          ...(outletMonths?.sales?.dailyRecording || {}),
+          ...(outletMonths?.dailyRecording || {}),
+          ...(monthData?.dailyRecording || {}),
+          ...(monthData?.sales?.dailyRecording || {}),
+        };
         let revenue = 0;
-        Object.entries(sales.dailyRecording || {}).forEach(([date, d]: [string, any]) => {
-          if (date.startsWith(monthPrefix)) {
-            revenue += d.revenue || 0;
+        Object.entries(dailyRec).forEach(([date, d]: [string, any]) => {
+          if (isDateInPeriod(date, selectedYear, i)) {
+            revenue += Number(d?.revenue) || 0;
           }
         });
         return revenue;
@@ -821,29 +846,33 @@ const YTDReportTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, s
   );
 };
 
-const QAAuditTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet }) => {
+const QAAuditTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const qaStatsTrend = useMemo(() => {
     return displayedOutlets.map(outlet => {
       const outletMonths = data[outlet] || {};
-      const monthlyScores = MONTHS.map((_, mIdx) => {
-        const mData = outletMonths[String(mIdx)] || {};
-        const dailyQA: Record<string, any> = mData.dailyQA || {};
-        const monthPrefix = `${selectedYear}-${String(mIdx + 1).padStart(2, '0')}`;
+      const computeMonthScore = (yr: number, mIdx: number) => {
+        const mData = getStrictOutletMonthData(outletMonths, mIdx, yr);
+        const dailyQA: Record<string, any> = {
+          ...(outletMonths?.dailyQA || {}),
+          ...(mData?.dailyQA || {}),
+        };
         let total = 0;
         let count = 0;
 
         Object.entries(dailyQA).forEach(([date, qa]: [string, any]) => {
-          if (date.startsWith(monthPrefix) && qa?.service) {
-            const fields = [Number(qa.service.product), Number(qa.service.cleanliness), Number(qa.service.grooming)].filter(v => v > 0);
-            const s = fields.length > 0 ? fields.reduce((a, b) => a + b, 0) / fields.length : 0;
+          if (isDateInPeriod(date, yr, mIdx) && qa?.service) {
+            const s = calcQAScore(qa.service, QA_SERVICE_SUBJECTS);
             if (s > 0) {
               total += s;
               count++;
@@ -851,13 +880,17 @@ const QAAuditTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, sho
           }
         });
         return count > 0 ? total / count : 0;
-      });
+      };
 
-      const today = new Date();
-      const currentMonthIdx = today.getMonth();
+      const monthlyScores = MONTHS.map((_, mIdx) => computeMonthScore(selectedYear, mIdx));
+
+      const currentMonthIdx = selectedMonth;
       const mtdResult = monthlyScores[currentMonthIdx] || 0;
       const lastMonthIdx = currentMonthIdx === 0 ? 11 : currentMonthIdx - 1;
-      const lastMonthResult = monthlyScores[lastMonthIdx] || 0;
+      const lastMonthYear = currentMonthIdx === 0 ? selectedYear - 1 : selectedYear;
+      const lastMonthResult = currentMonthIdx === 0
+        ? computeMonthScore(lastMonthYear, lastMonthIdx)
+        : (monthlyScores[lastMonthIdx] || 0);
       
       const target = 95.00; // Service target 95%
       const variance = mtdResult > 0 ? mtdResult - target : 0;
@@ -873,7 +906,7 @@ const QAAuditTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, sho
         lmVariance
       };
     });
-  }, [data, selectedYear, displayedOutlets]);
+  }, [data, selectedMonth, selectedYear, displayedOutlets]);
 
   const excelData = useMemo(() => {
     return qaStatsTrend.map((s, idx) => {
@@ -987,30 +1020,33 @@ const QAAuditTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, sho
   );
 };
 
-const AuditServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, selectedYear, selectedOutlet, lockedOutlet }) => {
+const AuditServiceTab: React.FC<TabProps> = ({ data, globalData, selectedMonth, selectedYear, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
-  const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const auditData = useMemo(() => {
     const allAudits: any[] = [];
     Object.values(globalData.dailyExternalAudit || {}).forEach((list: any) => {
-      list.forEach((item: any) => {
-        if (item.department === 'SERVICE' && item.date.startsWith(monthStr)) {
-          if (!selectedOutlet || selectedOutlet === 'ALL' || item.outlet === selectedOutlet) {
+      (list || []).forEach((item: any) => {
+        if (item.department === 'SERVICE' && isDateInPeriod(item.date, selectedYear, selectedMonth)) {
+          if (item.outlet && (isOutletInactive(item.outlet, activeOutletConfigs) || data?.[item.outlet]?.isDeleted)) return;
+          if (!effectiveOutlet || effectiveOutlet === 'ALL' || item.outlet === effectiveOutlet) {
             allAudits.push(item);
           }
         }
       });
     });
     return allAudits.sort((a, b) => b.date.localeCompare(a.date));
-  }, [globalData.dailyExternalAudit, monthStr, selectedOutlet]);
+  }, [globalData.dailyExternalAudit, selectedYear, selectedMonth, effectiveOutlet, activeOutletConfigs, data]);
 
   const handleExportExcel = async () => {
     const columns = [
@@ -1132,30 +1168,33 @@ const AuditServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, select
   );
 };
 
-const CpaServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, selectedYear, showToast, selectedOutlet, lockedOutlet }) => {
+const CpaServiceTab: React.FC<TabProps> = ({ data, globalData, selectedMonth, selectedYear, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
-  const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const cpaData = useMemo(() => {
     const allCpas: any[] = [];
     Object.values(globalData.dailyCPA || {}).forEach((list: any) => {
-      list.forEach((item: any) => {
-        if (item.division === 'SERVICE' && item.date.startsWith(monthStr)) {
-          if (!selectedOutlet || selectedOutlet === 'ALL' || item.outlet === selectedOutlet) {
+      (list || []).forEach((item: any) => {
+        if (item.division === 'SERVICE' && isDateInPeriod(item.date, selectedYear, selectedMonth)) {
+          if (item.outlet && (isOutletInactive(item.outlet, activeOutletConfigs) || data?.[item.outlet]?.isDeleted)) return;
+          if (!effectiveOutlet || effectiveOutlet === 'ALL' || item.outlet === effectiveOutlet) {
             allCpas.push(item);
           }
         }
       });
     });
     return allCpas.sort((a, b) => b.date.localeCompare(a.date));
-  }, [globalData.dailyCPA, monthStr, selectedOutlet]);
+  }, [globalData.dailyCPA, selectedYear, selectedMonth, effectiveOutlet, activeOutletConfigs, data]);
 
   const handleExportExcel = async () => {
     const columns = [
@@ -1302,30 +1341,34 @@ const CpaServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, selected
   );
 };
 
-const ComplaintServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, selectedYear, onUpdate, showToast, selectedOutlet, lockedOutlet }) => {
+const ComplaintServiceTab: React.FC<TabProps> = ({ data, globalData, selectedMonth, selectedYear, onUpdate, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const [selectedWeek, setSelectedWeek] = useState<number | null>(null);
   const managerName = "REGIONAL SERVICE";
-  const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
 
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const filteredComplaints = useMemo(() => {
     let comps = (globalData.guestComplaints || []).filter(c => 
-      c.complaintType === 'SERVICE QUALITY' && c.date.startsWith(monthStr)
+      c.complaintType === 'SERVICE QUALITY' &&
+      isDateInPeriod(c.date, selectedYear, selectedMonth) &&
+      (!c.outlet || (!isOutletInactive(c.outlet, activeOutletConfigs) && !data?.[c.outlet]?.isDeleted))
     );
-    if (selectedOutlet && selectedOutlet !== 'ALL') {
-      comps = comps.filter(c => c.outlet === selectedOutlet);
+    if (effectiveOutlet && effectiveOutlet !== 'ALL') {
+      comps = comps.filter(c => c.outlet === effectiveOutlet);
     }
     if (selectedWeek !== null) {
       comps = comps.filter(c => {
-        const day = parseInt(c.date.split("-")[2]);
-        if (selectedWeek === 1) return day <= 7;
+        const day = parseStrictDateParts(c.date)?.day || 0;
+        if (selectedWeek === 1) return day >= 1 && day <= 7;
         if (selectedWeek === 2) return day > 7 && day <= 15;
         if (selectedWeek === 3) return day > 15 && day <= 23;
         if (selectedWeek === 4) return day > 23;
@@ -1333,7 +1376,7 @@ const ComplaintServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, se
       });
     }
     return comps;
-  }, [globalData.guestComplaints, monthStr, selectedWeek, selectedOutlet]);
+  }, [globalData.guestComplaints, selectedYear, selectedMonth, selectedWeek, effectiveOutlet, activeOutletConfigs, data]);
 
   const updateComplaintStatus = (compId: string) => {
     if (!onUpdate) return;
@@ -1554,14 +1597,17 @@ const ComplaintServiceTab: React.FC<TabProps> = ({ globalData, selectedMonth, se
   );
 };
 
-const GoogleReviewTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet }) => {
+const GoogleReviewTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const tableData = useMemo(() => {
     return displayedOutlets.map((outlet, idx) => {
@@ -1714,34 +1760,35 @@ const GoogleReviewTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear
   );
 };
 
-const GSIIndexTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet }) => {
+const GSIIndexTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const gsiData = useMemo(() => {
     const stats = displayedOutlets.map((outlet, idx) => {
       const outletMonths = data[outlet] || {};
+      const allDailyGSI = extractAllGSIEntries(outletMonths);
       const monthlyStats = MONTHS.map((_, i) => {
-        const mData = outletMonths[String(i)] || {};
-        const dailyGSI: Record<string, GSIRow[]> = mData.dailyGSI || {};
-        const monthPrefix = `${selectedYear}-${String(i + 1).padStart(2, '0')}`;
         let totalPoints = 0;
         let maxPoints = 0;
         let totalMonthCards = 0;
         
-        Object.entries(dailyGSI).forEach(([date, rows]) => {
-          if (date.startsWith(monthPrefix) && rows.length > 0) {
+        Object.entries(allDailyGSI).forEach(([date, rows]) => {
+          if (isDateInPeriod(date, selectedYear, i) && Array.isArray(rows) && rows.length > 0) {
             let dayMaxCards = 0;
             rows.forEach(r => {
-              const excellent = r.excellent || 0;
-              const good = r.good || 0;
-              const average = r.average || 0;
-              const poor = r.poor || 0;
+              const excellent = Number(r?.excellent) || 0;
+              const good = Number(r?.good) || 0;
+              const average = Number(r?.average) || 0;
+              const poor = Number(r?.poor) || 0;
               const totalExceptAbstain = excellent + good + average + poor;
               
               if (totalExceptAbstain > 0) {
@@ -1897,26 +1944,35 @@ const GSIIndexTab: React.FC<TabProps> = ({ data, selectedYear, isPreviewMode, sh
   );
 };
 
-const LedgerAuditTab: React.FC<TabProps & { type: 'SATISFACTION' | 'COMPLIMENTARY' | 'CITY_LEDGER' }> = ({ data, selectedMonth, selectedYear, type, isPreviewMode, showToast, selectedOutlet, lockedOutlet }) => {
+const LedgerAuditTab: React.FC<TabProps & { type: 'SATISFACTION' | 'COMPLIMENTARY' | 'CITY_LEDGER' }> = ({ data, selectedMonth, selectedYear, type, isPreviewMode, showToast, selectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || data?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    return OUTLETS;
-  }, [effectiveOutlet]);
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [effectiveOutlet, activeOutletConfigs, data]);
 
   const ledgerAggregation = useMemo(() => {
     return displayedOutlets.map(outlet => {
-      const currentMonth = (data[outlet] || {})[String(selectedMonth)] || {};
+      const outletDoc = data[outlet] || {};
+      const currentMonth = getStrictOutletMonthData(outletDoc, selectedMonth, selectedYear);
       let items: any[] = [];
       
       const ledgerKey = type === 'SATISFACTION' ? 'dailyCustomerSat' : 
                         type === 'COMPLIMENTARY' ? 'dailyComplimentary' : 'dailyCityLedger';
       
-      const ledgerData = currentMonth[ledgerKey] || {};
-      Object.values(ledgerData).forEach((dailyItems: any) => {
-        items = [...items, ...(dailyItems || [])];
+      const ledgerData = {
+        ...(outletDoc[ledgerKey] || {}),
+        ...(currentMonth[ledgerKey] || {}),
+      };
+      Object.entries(ledgerData).forEach(([dateStr, dailyItems]: [string, any]) => {
+        if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(dailyItems)) {
+          items = [...items, ...dailyItems];
+        }
       });
 
       return {
@@ -1947,13 +2003,19 @@ const LedgerAuditTab: React.FC<TabProps & { type: 'SATISFACTION' | 'COMPLIMENTAR
     template += `*ITEM LIST* :\n`;
     
     // We need to fetch ALL items for the template, not just the slice(0,5)
-    const currentMonth = (data[outlet] || {})[String(selectedMonth)] || {};
+    const outletDoc = data[outlet] || {};
+    const currentMonth = getStrictOutletMonthData(outletDoc, selectedMonth, selectedYear);
     let allItems: any[] = [];
     const ledgerKey = type === 'SATISFACTION' ? 'dailyCustomerSat' : 
                       type === 'COMPLIMENTARY' ? 'dailyComplimentary' : 'dailyCityLedger';
-    const ledgerData = currentMonth[ledgerKey] || {};
-    Object.values(ledgerData).forEach((dailyItems: any) => {
-      allItems = [...allItems, ...(dailyItems || [])];
+    const ledgerData = {
+      ...(outletDoc[ledgerKey] || {}),
+      ...(currentMonth[ledgerKey] || {}),
+    };
+    Object.entries(ledgerData).forEach(([dateStr, dailyItems]: [string, any]) => {
+      if (isDateInPeriod(dateStr, selectedYear, selectedMonth) && Array.isArray(dailyItems)) {
+        allItems = [...allItems, ...dailyItems];
+      }
     });
 
     if (allItems.length === 0) {
@@ -2096,9 +2158,14 @@ const colorMap: Record<string, { text: string; bg: string; border: string; bgMut
   }
 };
 
-const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_LEDGER' | 'COMPLIMENTARY' }> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, type, selectedOutlet: propSelectedOutlet, lockedOutlet }) => {
+const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_LEDGER' | 'COMPLIMENTARY' }> = ({ data, selectedMonth, selectedYear, isPreviewMode, showToast, type, selectedOutlet: propSelectedOutlet, lockedOutlet, activeOutletConfigs }) => {
   const isOutletLocked = Boolean(lockedOutlet && lockedOutlet !== 'ALL');
   const [selectedOutlet, setSelectedOutlet] = useState<string>(lockedOutlet || propSelectedOutlet || 'ALL');
+
+  const activeOutletsList = useMemo(() => {
+    return Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !data?.[o]?.isDeleted);
+  }, [activeOutletConfigs, data]);
 
   useEffect(() => {
     if (lockedOutlet) {
@@ -2110,18 +2177,23 @@ const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_
 
   const allItems = useMemo(() => {
     let consolidated: any[] = [];
-    const monthStr = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
     const ledgerKey = type === 'SATISFACTION' ? 'dailyCustomerSat' : 
                       type === 'COMPLIMENTARY' ? 'dailyComplimentary' : 'dailyCityLedger';
-    const targetOutlets = lockedOutlet ? [lockedOutlet] : OUTLETS;
+    const targetOutlets = lockedOutlet
+      ? (isOutletInactive(lockedOutlet, activeOutletConfigs) || data?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet])
+      : activeOutletsList;
 
     targetOutlets.forEach(outlet => {
-      const monthData = (data[outlet] || {})[String(selectedMonth)] || {};
-      const ledgerData = monthData[ledgerKey] || {};
+      const outletDoc = data[outlet] || {};
+      const monthData = getStrictOutletMonthData(outletDoc, selectedMonth, selectedYear);
+      const ledgerData = {
+        ...(outletDoc[ledgerKey] || {}),
+        ...(monthData[ledgerKey] || {}),
+      };
       
       Object.entries(ledgerData).forEach(([date, items]: [string, any]) => {
-        if (date.startsWith(monthStr)) {
-          const itemsWithMeta = (items || []).map((item: any) => ({
+        if (isDateInPeriod(date, selectedYear, selectedMonth) && Array.isArray(items)) {
+          const itemsWithMeta = items.map((item: any) => ({
             ...item,
             date,
             outlet
@@ -2132,7 +2204,7 @@ const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_
     });
 
     return consolidated.sort((a, b) => b.date.localeCompare(a.date));
-  }, [data, selectedMonth, selectedYear, type, lockedOutlet]);
+  }, [data, selectedMonth, selectedYear, type, lockedOutlet, activeOutletsList, activeOutletConfigs]);
 
   const totalRegional = allItems.reduce((acc, curr) => acc + (Number(curr.price) * Number(curr.qty) || 0), 0);
 
@@ -2161,10 +2233,10 @@ const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_
   const outletsToRender = useMemo(() => {
     if (lockedOutlet) return [lockedOutlet];
     if (selectedOutlet === 'ALL' || !selectedOutlet) {
-      return OUTLETS;
+      return activeOutletsList;
     }
-    return [selectedOutlet];
-  }, [selectedOutlet, lockedOutlet]);
+    return isOutletInactive(selectedOutlet, activeOutletConfigs) || data?.[selectedOutlet]?.isDeleted ? [] : [selectedOutlet];
+  }, [selectedOutlet, lockedOutlet, activeOutletsList, activeOutletConfigs, data]);
 
   return (
     <section className="space-y-6">
@@ -2205,7 +2277,7 @@ const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_
           >
             Semua Outlet
           </button>
-          {OUTLETS.map(outlet => {
+          {activeOutletsList.map(outlet => {
             const hasData = allItems.some(item => item.outlet === outlet);
             return (
               <button
@@ -2329,25 +2401,32 @@ const ConsolidatedLedgerTab: React.FC<TabProps & { type: 'SATISFACTION' | 'CITY_
   );
 };
 
-const OvertimeMTDTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, globalData, isPreviewMode, showToast, selectedOutlet, selectedArea, lockedOutlet }) => {
+const OvertimeMTDTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear, globalData, isPreviewMode, showToast, selectedOutlet, selectedArea, lockedOutlet, activeOutletConfigs }) => {
   const effectiveOutlet = lockedOutlet || selectedOutlet;
   const displayedOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet, activeOutletConfigs) || (data as any)?.[effectiveOutlet]?.isDeleted
+        ? []
+        : [effectiveOutlet];
     }
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(data || {})])).filter(o => !(data as any)?.[o]?.isDeleted);
+    const activeNames = Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !(data as any)?.[o]?.isDeleted);
     const activeAreas = getActiveRegionalAreas(activeNames);
     if (selectedArea && selectedArea !== 'ALL' && activeAreas[selectedArea]) {
       return activeAreas[selectedArea];
     }
     return activeNames;
-  }, [effectiveOutlet, selectedArea, data]);
+  }, [effectiveOutlet, selectedArea, data, activeOutletConfigs]);
 
   const areaGroups = useMemo(() => {
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(data || {})])).filter(o => !(data as any)?.[o]?.isDeleted);
+    const activeNames = Array.from(new Set([...getActiveOutletNames(activeOutletConfigs), ...Object.keys(data || {})]))
+      .filter(o => !isOutletInactive(o, activeOutletConfigs) && !(data as any)?.[o]?.isDeleted);
     const activeAreas = getActiveRegionalAreas(activeNames);
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
+    const areas = Object.keys(activeAreas);
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
+      if (isOutletInactive(effectiveOutlet, activeOutletConfigs) || (data as any)?.[effectiveOutlet]?.isDeleted) {
+        return [];
+      }
       const area = getAreaForOutlet(effectiveOutlet);
       return [{ areaName: area, outlets: [effectiveOutlet] }];
     }
@@ -2359,7 +2438,7 @@ const OvertimeMTDTab: React.FC<TabProps> = ({ data, selectedMonth, selectedYear,
       areaName: a,
       outlets: activeAreas[a] || []
     })).filter(g => g.outlets.length > 0);
-  }, [effectiveOutlet, selectedArea, data]);
+  }, [effectiveOutlet, selectedArea, data, activeOutletConfigs]);
 
   const otData = useMemo(() => {
     // 1. Define Period (26th Prev - 25th Current) as string list to match AttendanceModule
@@ -2763,19 +2842,21 @@ const RegionalManagerModule: React.FC<RMProps> = ({
 
   const availableOutlets = useMemo(() => {
     if (isOutletLocked && lockedOutlet) {
-      return [lockedOutlet];
+      return isOutletInactive(lockedOutlet, activeOutletConfigs) || allOutletsData?.[lockedOutlet]?.isDeleted
+        ? []
+        : [lockedOutlet];
     }
     const activeNames = getActiveOutletNames(activeOutletConfigs);
     const set = new Set<string>();
     activeNames.forEach(name => {
       const d = allOutletsData?.[name];
-      if (!d || !d.isDeleted) {
+      if (!isOutletInactive(name, activeOutletConfigs) && (!d || !d.isDeleted)) {
         set.add(name);
       }
     });
-    // Also include any outlet that is currently in allOutletsData from database
+    // Also include any outlet currently in allOutletsData as long as it is active and not deleted
     Object.entries(allOutletsData || {}).forEach(([name, d]: [string, any]) => {
-      if (!d || !d.isDeleted) {
+      if (name && !isOutletInactive(name, activeOutletConfigs) && (!d || !d.isDeleted)) {
         set.add(name);
       }
     });
@@ -2797,7 +2878,8 @@ const RegionalManagerModule: React.FC<RMProps> = ({
   const activeData = useMemo(() => {
     if (selectedOutlet && selectedOutlet !== 'ALL') {
       const outletData = allOutletsData[selectedOutlet] || {};
-      const monthData = outletData[String(selectedMonth)] || outletData[selectedMonth] || {};
+      const monthData = getStrictOutletMonthData(outletData, selectedMonth, selectedYear);
+      const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
       
       const outletStaffList = (outletData.staffList && outletData.staffList.length > 0)
         ? outletData.staffList
@@ -2814,7 +2896,7 @@ const RegionalManagerModule: React.FC<RMProps> = ({
         : (aggregatedGlobalData.leaveRecords || []).filter((r: any) => r && (r.outlet === selectedOutlet || activeStaffIds.has(r.staffId)));
 
       const outletAttendance: Record<string, any[]> = {};
-      const sourceAttendance = monthData.dailyAttendance || outletData.dailyAttendance || aggregatedGlobalData.dailyAttendance || {};
+      const sourceAttendance = { ...(outletData.dailyAttendance || {}), ...(monthData.dailyAttendance || {}) };
       Object.entries(sourceAttendance).forEach(([d, arr]: [string, any]) => {
         if (Array.isArray(arr)) {
           const filtered = arr.filter((a: any) => a && (a.outlet === selectedOutlet || activeStaffIds.has(a.staffId)));
@@ -2823,7 +2905,7 @@ const RegionalManagerModule: React.FC<RMProps> = ({
       });
 
       const outletOvertime: Record<string, any[]> = {};
-      const sourceOvertime = monthData.dailyOvertime || outletData.dailyOvertime || aggregatedGlobalData.dailyOvertime || {};
+      const sourceOvertime = { ...(outletData.dailyOvertime || {}), ...(monthData.dailyOvertime || {}) };
       Object.entries(sourceOvertime).forEach(([d, arr]: [string, any]) => {
         if (Array.isArray(arr)) {
           const filtered = arr.filter((o: any) => o && (o.outlet === selectedOutlet || activeStaffIds.has(o.staffId)));
@@ -2839,7 +2921,8 @@ const RegionalManagerModule: React.FC<RMProps> = ({
 
       const isCurrentSessionOutlet = globalData && (globalData as any).outlet === selectedOutlet;
 
-      const salesData = monthData.sales || outletData.sales || (isCurrentSessionOutlet ? globalData.sales : INITIAL_STATE.sales);
+      const scopedOutletSales = (outletData.sales?.periodKey === monthKey || !outletData.sales?.periodKey) ? outletData.sales : undefined;
+      const salesData = monthData.sales || scopedOutletSales || (isCurrentSessionOutlet ? globalData.sales : INITIAL_STATE.sales);
 
       return {
         ...INITIAL_STATE,
@@ -2856,7 +2939,7 @@ const RegionalManagerModule: React.FC<RMProps> = ({
       };
     }
     return aggregatedGlobalData;
-  }, [selectedOutlet, allOutletsData, aggregatedGlobalData, selectedMonth, globalData]);
+  }, [selectedOutlet, allOutletsData, aggregatedGlobalData, selectedMonth, selectedYear, globalData]);
 
   const effectiveSelectedOutlet = isOutletLocked && lockedOutlet ? lockedOutlet : selectedOutlet;
   const effectiveSelectedArea = isOutletLocked && lockedOutlet ? (getAreaForOutlet(lockedOutlet) || 'ALL') : selectedArea;
@@ -2871,7 +2954,8 @@ const RegionalManagerModule: React.FC<RMProps> = ({
     selectedYear, 
     globalData: activeData, 
     isPreviewMode, 
-    onUpdate 
+    onUpdate,
+    activeOutletConfigs
   };
 
   // WhatsApp Report State & Helpers
@@ -2992,9 +3076,11 @@ const RegionalManagerModule: React.FC<RMProps> = ({
                       className="bg-transparent text-amber-200 font-black text-xs outline-none cursor-pointer"
                     >
                       <option value="ALL" className="bg-slate-900 text-white">Semua Area</option>
-                      <option value="JAKARTA" className="bg-slate-900 text-white">JAKARTA</option>
-                      <option value="TANGGERANG" className="bg-slate-900 text-white">TANGGERANG</option>
-                      <option value="BEKASI & CIBUBUR" className="bg-slate-900 text-white">BEKASI & CIBUBUR</option>
+                      {Object.entries(activeRegionalAreas)
+                        .filter(([, oList]: [string, string[]]) => oList.length > 0)
+                        .map(([areaName]) => (
+                          <option key={areaName} value={areaName} className="bg-slate-900 text-white">{areaName}</option>
+                        ))}
                     </select>
                  </div>
                  <div className="flex items-center gap-2 bg-slate-800/80 px-3 py-1.5 rounded-xl border border-white/10">
@@ -3084,9 +3170,11 @@ const RegionalManagerModule: React.FC<RMProps> = ({
                         className="bg-slate-950 border border-amber-500/40 rounded-xl px-2.5 py-2 text-amber-300 font-black text-[10px] outline-none tracking-wider uppercase focus:ring-1 focus:ring-amber-500"
                       >
                         <option value="ALL">🌐 SEMUA AREA</option>
-                        <option value="JAKARTA">📍 JAKARTA</option>
-                        <option value="TANGGERANG">📍 TANGGERANG</option>
-                        <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+                        {Object.entries(activeRegionalAreas)
+                          .filter(([, oList]: [string, string[]]) => oList.length > 0)
+                          .map(([areaName]) => (
+                            <option key={areaName} value={areaName}>📍 {areaName}</option>
+                          ))}
                       </select>
 
                       <select
@@ -3373,8 +3461,11 @@ const RegionalManagerModule: React.FC<RMProps> = ({
                         </p>
                       </div>
                       {(() => {
-                        const lastUpdates = Object.values(allOutletsData)
-                          .map((d: any) => d._lastUpdated)
+                        const targetEntries = isOutletLocked && lockedOutlet
+                          ? [[lockedOutlet, allOutletsData?.[lockedOutlet]]]
+                          : Object.entries(allOutletsData || {}).filter(([name, d]: [string, any]) => !isOutletInactive(name, activeOutletConfigs) && (!d || !d.isDeleted));
+                        const lastUpdates = targetEntries
+                          .map(([, d]: [string, any]) => d?._lastUpdated)
                           .filter(Boolean)
                           .sort()
                           .reverse();

@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { VoidBillRecord } from '../types';
-import { OUTLETS, getActiveOutletNames } from '../constants';
+import { getActiveOutletNames, getActiveRegionalAreas, getAreaForOutlet, isOutletInactive, isDateInPeriod } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 
@@ -50,9 +50,13 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
     };
     window.addEventListener('voidBillsUpdated', handleVoidUpdate);
     window.addEventListener('appVoidBillsUpdated', handleVoidUpdate);
+    window.addEventListener('appOutletConfigsChanged', handleVoidUpdate);
+    window.addEventListener('appOutletDeleted', handleVoidUpdate);
     return () => {
       window.removeEventListener('voidBillsUpdated', handleVoidUpdate);
       window.removeEventListener('appVoidBillsUpdated', handleVoidUpdate);
+      window.removeEventListener('appOutletConfigsChanged', handleVoidUpdate);
+      window.removeEventListener('appOutletDeleted', handleVoidUpdate);
     };
   }, []);
 
@@ -68,14 +72,21 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth] || 'Bulan';
 
-  const activeOutletList = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet];
-    return getActiveOutletNames();
-  }, [lockedOutlet]);
-
   const sourceData = useMemo(() => {
     return allOutletsData || data || {};
   }, [allOutletsData, data, updateVersion]);
+
+  const activeOutletList = useMemo(() => {
+    if (lockedOutlet) {
+      return isOutletInactive(lockedOutlet) || sourceData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
+    }
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !sourceData?.[o]?.isDeleted);
+    if (selectedArea && selectedArea !== 'ALL') {
+      const activeAreas = getActiveRegionalAreas(activeNames);
+      return activeNames.filter(o => getAreaForOutlet(o) === selectedArea || (activeAreas[selectedArea] || []).includes(o as any));
+    }
+    return activeNames;
+  }, [lockedOutlet, selectedArea, sourceData, updateVersion]);
 
   // Aggregate all void bills across all outlets for the selected period
   const allPeriodVoidBills = useMemo(() => {
@@ -123,7 +134,7 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
               dayList.forEach((rec: any) => {
                 if (rec && rec.id) {
                   const recDate = String(rec.date || dKey || '');
-                  if (recDate.startsWith(monthKey)) {
+                  if (isDateInPeriod(recDate, selectedYear, selectedMonth)) {
                     if (!seenIds.has(rec.id)) {
                       seenIds.add(rec.id);
                       records.push({
@@ -144,7 +155,7 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
           st.voidBills.forEach((rec: any) => {
             if (rec && rec.id) {
               const recDate = String(rec.date || '');
-              if (recDate.startsWith(monthKey)) {
+              if (isDateInPeriod(recDate, selectedYear, selectedMonth)) {
                 if (!seenIds.has(rec.id)) {
                   seenIds.add(rec.id);
                   records.push({
@@ -161,7 +172,7 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
     });
 
     return records.sort((a, b) => b.date.localeCompare(a.date));
-  }, [sourceData, activeOutletList, monthKey, selectedMonth, updateVersion]);
+  }, [sourceData, activeOutletList, monthKey, selectedMonth, selectedYear, updateVersion]);
 
   // Filtered void bills
   const filteredVoidBills = useMemo(() => {

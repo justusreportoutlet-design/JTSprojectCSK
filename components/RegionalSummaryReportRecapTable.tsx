@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { getAreaForOutlet } from '../constants';
+import { getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas } from '../constants';
 
 /**
  * Resolves the Patty Cash Budget for an outlet and month
@@ -271,27 +271,41 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
     });
   }, [items, searchQuery, selectedAreaFilter, effectiveOutlet, lockedOutlet]);
 
+  const activeAreaList = useMemo(() => {
+    const activeAreas = getActiveRegionalAreas(getActiveOutletNames());
+    const keys = Object.keys(activeAreas);
+    items.forEach(it => {
+      const a = (it.area || getAreaForOutlet(it.outlet) || 'JAKARTA').toUpperCase();
+      const norm = a.includes('TANGGERANG') || a.includes('TANGERANG') || a.includes('ALSUT')
+        ? 'TANGGERANG'
+        : a.includes('BEKASI') || a.includes('CIBUBUR')
+        ? 'BEKASI & CIBUBUR'
+        : a;
+      if (!keys.includes(norm)) keys.push(norm);
+    });
+    return keys;
+  }, [items]);
+
   // Group items by Area
   const groupedItems = useMemo(() => {
-    const areas: { [areaName: string]: OutletSummaryRecapItem[] } = {
-      'JAKARTA': [],
-      'TANGGERANG': [],
-      'BEKASI & CIBUBUR': []
-    };
+    const areas: { [areaName: string]: OutletSummaryRecapItem[] } = {};
+    activeAreaList.forEach(a => {
+      areas[a] = [];
+    });
 
     filteredItems.forEach(it => {
-      const a = (it.area || 'JAKARTA').toUpperCase();
-      if (a.includes('TANGGERANG') || a.includes('ALSUT')) {
-        areas['TANGGERANG'].push(it);
-      } else if (a.includes('BEKASI') || a.includes('CIBUBUR')) {
-        areas['BEKASI & CIBUBUR'].push(it);
-      } else {
-        areas['JAKARTA'].push(it);
-      }
+      const raw = (it.area || getAreaForOutlet(it.outlet) || 'JAKARTA').toUpperCase();
+      const norm = raw.includes('TANGGERANG') || raw.includes('TANGERANG') || raw.includes('ALSUT')
+        ? 'TANGGERANG'
+        : raw.includes('BEKASI') || raw.includes('CIBUBUR')
+        ? 'BEKASI & CIBUBUR'
+        : raw;
+      if (!areas[norm]) areas[norm] = [];
+      areas[norm].push(it);
     });
 
     return areas;
-  }, [filteredItems]);
+  }, [filteredItems, activeAreaList]);
 
   // Compute Subtotals for an array of items
   const computeSubtotal = (rows: OutletSummaryRecapItem[]) => {
@@ -578,7 +592,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
 
       // Data Rows grouped by area
       let rowNum = 1;
-      (['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).forEach(areaKey => {
+      Object.keys(groupedItems).forEach(areaKey => {
         const areaRows = groupedItems[areaKey] || [];
         if (areaRows.length === 0) return;
 
@@ -880,7 +894,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
             <>
               {/* Area Filter Tabs */}
               <div className="flex items-center bg-slate-950/60 p-1 rounded-xl border border-white/5 text-[10px] font-bold">
-                {(['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(a => (
+                {(['ALL', ...activeAreaList]).map(a => (
                   <button
                     key={a}
                     onClick={() => setSelectedAreaFilter(a)}
@@ -1177,7 +1191,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
 
             {/* Table Body */}
             <tbody className="divide-y divide-white/5 text-[11px]">
-              {(['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(areaKey => {
+              {Object.keys(groupedItems).map(areaKey => {
                 const areaRows = groupedItems[areaKey] || [];
                 if (areaRows.length === 0) return null;
                 const sub = computeSubtotal(areaRows);

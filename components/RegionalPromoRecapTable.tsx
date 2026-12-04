@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect } from 'react';
-import { AppState, Outlet, BankingPromoItem } from '../types';
-import { OUTLETS, MONTHS, getStoredBankPromos, getActiveOutletNames } from '../constants';
+import { AppState, BankingPromoItem } from '../types';
+import { MONTHS, getStoredBankPromos, getActiveOutletNames, getAreaForOutlet, isOutletInactive, isDateInPeriod, getStrictOutletMonthData } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import { doc, getDoc } from 'firebase/firestore';
@@ -45,10 +45,12 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
   const [selectedPromoDetail, setSelectedPromoDetail] = useState<PromoRegionalSummary | null>(null);
   const [promoConfigVersion, setPromoConfigVersion] = useState<number>(0);
 
-  // Live real-time listener for promo settings added in Outlet Control or cloud
+  // Live real-time listener for promo settings and outlet configs added in Outlet Control or cloud
   useEffect(() => {
     const handlePromoChange = () => setPromoConfigVersion(v => v + 1);
     window.addEventListener('appPromoSettingsChanged', handlePromoChange);
+    window.addEventListener('appOutletConfigsChanged', handlePromoChange);
+    window.addEventListener('appOutletDeleted', handlePromoChange);
 
     const fetchPromo = async () => {
       try {
@@ -70,35 +72,23 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
 
     return () => {
       window.removeEventListener('appPromoSettingsChanged', handlePromoChange);
+      window.removeEventListener('appOutletConfigsChanged', handlePromoChange);
+      window.removeEventListener('appOutletDeleted', handlePromoChange);
     };
   }, []);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTHS[selectedMonth];
 
-  // Helper to get area for outlet
-  const getAreaForOutlet = (outletName: string): string => {
-    const jkt = ['SH KELAPA GADING', 'SH CIPETE', 'SH SENAYAN PARK', 'SH PIM 3', 'SH CITRA 6', 'SH GANDARIA CITY'];
-    const tgr = ['SH THE BARN', 'SH BINTARO', 'SH SUMMARECON SERPONG', 'SH LIVING WORLD', 'SH SUPERMAL KARAWACI', 'SH BINTARO XCHANGE'];
-    const bks = ['SH GRAND KOTA BINTANG', 'SH SUMMARECON BEKASI', 'SH CIBUBUR'];
-    const bdg = ['SH BANDUNG', 'SH DAGO', 'SH RIAU', 'SH PARIS VAN JAVA', 'SH TSMM'];
-
-    if (jkt.includes(outletName)) return 'JAKARTA';
-    if (tgr.includes(outletName)) return 'TANGGERANG';
-    if (bks.includes(outletName)) return 'BEKASI & CIBUBUR';
-    if (bdg.includes(outletName)) return 'BANDUNG';
-    return 'OTHER';
-  };
-
   // Filter outlets by area / selected outlet
   const targetOutlets = useMemo(() => {
     if (effectiveOutlet && effectiveOutlet !== 'ALL') {
-      return [effectiveOutlet];
+      return isOutletInactive(effectiveOutlet) || allOutletsData?.[effectiveOutlet]?.isDeleted ? [] : [effectiveOutlet];
     }
-    const activeOutlets = getActiveOutletNames();
+    const activeOutlets = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
     if (!selectedArea || selectedArea === 'ALL') return activeOutlets;
     return activeOutlets.filter(o => getAreaForOutlet(o) === selectedArea);
-  }, [selectedArea, effectiveOutlet]);
+  }, [selectedArea, effectiveOutlet, promoConfigVersion, allOutletsData]);
 
   // Aggregate master list of all promos (active and historical/inactive)
   const masterPromosList: BankingPromoItem[] = useMemo(() => {
@@ -156,11 +146,11 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
 
     // Pull from each outlet's data across months
     const outletSource = (effectiveOutlet && effectiveOutlet !== 'ALL')
-      ? [effectiveOutlet]
-      : getActiveOutletNames();
+      ? (isOutletInactive(effectiveOutlet) || allOutletsData?.[effectiveOutlet]?.isDeleted ? [] : [effectiveOutlet])
+      : getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
     outletSource.forEach(outletName => {
       const outletMonths = allOutletsData?.[outletName] || {};
-      const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
 
       const outPromos = outletMonths.bankingPromos || mData.bankingPromos || outletMonths.promoSettings?.customBankPromos || mData.promoSettings?.customBankPromos;
       if (Array.isArray(outPromos)) {
@@ -190,16 +180,20 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
 
       targetOutlets.forEach(outletName => {
         const outletMonths = allOutletsData?.[outletName] || {};
-        const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
-        const sales = mData.sales || outletMonths.sales || {};
-        const dailyRecording = sales.dailyRecording || outletMonths.dailyRecording || mData.dailyRecording || {};
+        const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
+        const dailyRecording = {
+          ...(outletMonths.dailyRecording || {}),
+          ...(outletMonths.sales?.dailyRecording || {}),
+          ...(mData.dailyRecording || {}),
+          ...(mData.sales?.dailyRecording || {})
+        };
 
         let outCovers = 0;
         let outRev = 0;
         let outDisc = 0;
 
         Object.entries(dailyRecording).forEach(([dateStr, rec]: [string, any]) => {
-          if (!dateStr.startsWith(monthKey) && !dateStr.startsWith(`${selectedYear}-${selectedMonth + 1}-`)) return;
+          if (!isDateInPeriod(dateStr, selectedYear, selectedMonth)) return;
           if (!rec) return;
 
           if (promo.id === 'digibank' || promo.name.toLowerCase().includes('digibank')) {

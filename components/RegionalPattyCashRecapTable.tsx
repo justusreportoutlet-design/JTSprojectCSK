@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, Outlet } from '../types';
-import { OUTLETS, REGIONAL_AREAS, MONTHS, INITIAL_STATE, getAreaForOutlet } from '../constants';
+import { MONTHS, INITIAL_STATE, getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, isOutletInactive, getStrictOutletMonthData, parseStrictDateParts } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import { RegionalMatrixReportTable } from './RegionalMatrixReportTable';
@@ -70,6 +70,17 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
   const [selectedOutletForModal, setSelectedOutletForModal] = useState<OutletPattyCashRow | null>(null);
   const [modalCategoryFilter, setModalCategoryFilter] = useState<string>('ALL');
   const [activeReportTab, setActiveReportTab] = useState<'CATEGORY_RECAP' | 'COMMODITY_BREAKDOWN' | 'MATRIX_HARIAN' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_LAST_WEEK' | 'COMPARE_LAST_MONTH'>('CATEGORY_RECAP');
+  const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
+
+  React.useEffect(() => {
+    const handleConfigChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleConfigChange);
+    window.addEventListener('appOutletDeleted', handleConfigChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleConfigChange);
+      window.removeEventListener('appOutletDeleted', handleConfigChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (lockedOutlet) setLocalArea('ALL');
@@ -105,9 +116,8 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
       }
 
       if (outData) {
-        const mKey = String(selectedMonth);
-        const mData = outData[mKey] || outData[selectedMonth] || outData.monthlyData?.[mKey] || outData.monthlyData?.[selectedMonth];
-        if (mData) {
+        const mData = getStrictOutletMonthData(outData, selectedMonth, selectedYear);
+        if (mData && Object.keys(mData).length > 0) {
           return {
             ...INITIAL_STATE,
             ...outData,
@@ -146,18 +156,30 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
     };
   };
 
+  const activeAreaMap = useMemo(() => {
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+    return getActiveRegionalAreas(activeNames);
+  }, [outletConfigVersion, allOutletsData]);
+
   // Determine list of displayed outlets
   const displayedOutlets = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet as Outlet];
-    let list: Outlet[] = [...OUTLETS];
-    if (localArea !== 'ALL' && REGIONAL_AREAS[localArea]) {
-      list = REGIONAL_AREAS[localArea];
+    if (lockedOutlet) {
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet as Outlet];
+    }
+    const activeNames = getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+    let list: Outlet[] = [...activeNames] as Outlet[];
+    if (localArea !== 'ALL') {
+      if (activeAreaMap[localArea]) {
+        list = activeAreaMap[localArea];
+      } else {
+        list = list.filter(o => getAreaForOutlet(o) === localArea);
+      }
     }
     if (localOutlet && localOutlet !== 'ALL') {
       list = list.filter(o => o === localOutlet);
     }
     return list;
-  }, [lockedOutlet, localArea, localOutlet]);
+  }, [lockedOutlet, localArea, localOutlet, activeAreaMap, outletConfigVersion, allOutletsData]);
 
   // Aggregate rows per outlet
   const rows: OutletPattyCashRow[] = useMemo(() => {
@@ -287,18 +309,18 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
         rows
       }];
     }
-    const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
-    if (localArea !== 'ALL' && REGIONAL_AREAS[localArea]) {
+    const areas = Object.keys(activeAreaMap);
+    if (localArea !== 'ALL') {
       return [{
         areaName: localArea,
-        rows: rows.filter(r => getAreaForOutlet(r.outlet) === localArea || (REGIONAL_AREAS[localArea] || []).includes(r.outlet))
-      }];
+        rows: rows.filter(r => getAreaForOutlet(r.outlet) === localArea || (activeAreaMap[localArea] || []).includes(r.outlet))
+      }].filter(g => g.rows.length > 0);
     }
     return areas.map(a => ({
       areaName: a,
-      rows: rows.filter(r => getAreaForOutlet(r.outlet) === a || (REGIONAL_AREAS[a] || []).includes(r.outlet))
+      rows: rows.filter(r => getAreaForOutlet(r.outlet) === a || (activeAreaMap[a] || []).includes(r.outlet))
     })).filter(g => g.rows.length > 0);
-  }, [lockedOutlet, localArea, rows]);
+  }, [lockedOutlet, localArea, rows, activeAreaMap]);
 
   // Grand Total Regional
   const grandTotal = useMemo(() => {
@@ -779,8 +801,9 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
           }
           extractDailyValue={(outletMonths, dateStr) => {
             if (!outletMonths) return 0;
-            const mIdx = parseInt(dateStr.split('-')[1], 10) - 1;
-            const mData = outletMonths[String(mIdx)] || outletMonths[mIdx] || outletMonths.monthlyData?.[String(mIdx)] || outletMonths;
+            const parts = parseStrictDateParts(dateStr);
+            if (!parts) return 0;
+            const mData = getStrictOutletMonthData(outletMonths, parts.monthIdx, parts.year);
             const LEDGER_KEYS = [
               'dailyNonCommodityLedger',
               'dailyCommodityLedger',
@@ -792,7 +815,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
             ];
             let sum = 0;
             LEDGER_KEYS.forEach(lk => {
-              let list = mData[lk]?.[dateStr] || outletMonths[lk]?.[dateStr];
+              let list = mData?.[lk]?.[dateStr] || outletMonths?.[lk]?.[dateStr];
               if (!list) {
                 for (const k of Object.keys(outletMonths)) {
                   if (outletMonths[k]?.[lk]?.[dateStr]) {
@@ -809,8 +832,9 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
           }}
           extractDailyTxCount={(outletMonths, dateStr) => {
             if (!outletMonths) return 0;
-            const mIdx = parseInt(dateStr.split('-')[1], 10) - 1;
-            const mData = outletMonths[String(mIdx)] || outletMonths[mIdx] || outletMonths.monthlyData?.[String(mIdx)] || outletMonths;
+            const parts = parseStrictDateParts(dateStr);
+            if (!parts) return 0;
+            const mData = getStrictOutletMonthData(outletMonths, parts.monthIdx, parts.year);
             const LEDGER_KEYS = [
               'dailyNonCommodityLedger',
               'dailyCommodityLedger',
@@ -822,7 +846,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
             ];
             let count = 0;
             LEDGER_KEYS.forEach(lk => {
-              let list = mData[lk]?.[dateStr] || outletMonths[lk]?.[dateStr];
+              let list = mData?.[lk]?.[dateStr] || outletMonths?.[lk]?.[dateStr];
               if (!list) {
                 for (const k of Object.keys(outletMonths)) {
                   if (outletMonths[k]?.[lk]?.[dateStr]) {
@@ -847,12 +871,12 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
         {!lockedOutlet ? (
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
-            {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+            {['ALL', ...Object.keys(activeAreaMap)].map(area => (
               <button
                 key={area}
                 onClick={() => {
                   setLocalArea(area);
-                  if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
+                  if (area !== 'ALL' && localOutlet && !activeAreaMap[area]?.includes(localOutlet as Outlet) && getAreaForOutlet(localOutlet) !== area) {
                     setLocalOutlet('');
                   }
                 }}

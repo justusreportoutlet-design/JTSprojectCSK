@@ -1,5 +1,5 @@
 import { AppState } from '../types';
-import { INITIAL_STATE } from '../constants';
+import { INITIAL_STATE, isOutletInactive } from '../constants';
 
 export const buildAggregatedGlobalData = (allOutletsData: Record<string, any>, currentGlobalData: any): AppState => {
   const allStaffMap: Record<string, any> = {};
@@ -154,7 +154,7 @@ export const buildAggregatedGlobalData = (allOutletsData: Record<string, any>, c
   // 2. Iterate over each outlet in allOutletsData
   if (allOutletsData && typeof allOutletsData === 'object') {
     Object.entries(allOutletsData).forEach(([outletName, outletData]) => {
-      if (!outletData || typeof outletData !== 'object') return;
+      if (!outletData || typeof outletData !== 'object' || outletData.isDeleted || isOutletInactive(outletName)) return;
 
       if (outletData.manpowerData && typeof outletData.manpowerData === 'object') {
         Object.assign(aggregatedManpowerData, outletData.manpowerData);

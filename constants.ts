@@ -54,32 +54,63 @@ export const markOutletDeleted = (name: string) => {
   } catch (e) {}
 };
 
-export const getActiveOutletConfigs = (customOutlets?: OutletConfig[]): OutletConfig[] => {
-  const deletedSet = new Set(getDeletedOutletNames());
-  const defaultNames = new Set(DEFAULT_OUTLET_CONFIGS.map(d => d.name));
+export const normalizeOutletKey = (name?: string): string => {
+  const raw = String(name || '').trim().toUpperCase();
+  if (!raw) return '';
+  const noPrefix = raw.startsWith('SH ') ? raw.slice(3).trim() : raw;
+  if (noPrefix === 'ALSUT' || raw === 'SH ALSUT') return 'ALAM SUTERA';
+  return noPrefix;
+};
+
+export const getAllOutletConfigs = (customOutlets?: OutletConfig[]): OutletConfig[] => {
+  const deletedSet = new Set(getDeletedOutletNames().map(n => normalizeOutletKey(n)));
+  const defaultNames = new Set(DEFAULT_OUTLET_CONFIGS.map(d => normalizeOutletKey(d.name)));
+
+  const normalizeList = (list: OutletConfig[]): OutletConfig[] => {
+    const merged: OutletConfig[] = [];
+    const seen = new Set<string>();
+    list.forEach((item: any) => {
+      if (!item || !item.name) return;
+      const key = normalizeOutletKey(item.name);
+      if (seen.has(key)) return;
+      seen.add(key);
+      merged.push({
+        ...item,
+        isActive: item.isActive !== false
+      });
+    });
+    DEFAULT_OUTLET_CONFIGS.forEach(def => {
+      const defKey = normalizeOutletKey(def.name);
+      if (!seen.has(defKey)) {
+        seen.add(defKey);
+        merged.push({ ...def, isActive: true });
+      }
+    });
+    return merged.filter((o: any) => {
+      const key = normalizeOutletKey(o.name);
+      return !o.isDeleted && (!deletedSet.has(key) || defaultNames.has(key));
+    });
+  };
 
   if (customOutlets && Array.isArray(customOutlets) && customOutlets.length > 0) {
-    return customOutlets.filter(o => !o.isDeleted && (!deletedSet.has(o.name) || defaultNames.has(o.name)));
+    return normalizeList(customOutlets);
   }
   try {
     const raw = typeof window !== 'undefined' ? localStorage.getItem('APP_OUTLET_CONFIGS') : null;
     if (raw) {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed) && parsed.length > 0) {
-        const merged = [...parsed];
-        // Ensure all core 8 outlets exist
-        DEFAULT_OUTLET_CONFIGS.forEach(def => {
-          if (!merged.some((m: any) => m.name === def.name)) {
-            merged.push(def);
-          }
-        });
-        return merged.filter((o: any) => !o.isDeleted && (!deletedSet.has(o.name) || defaultNames.has(o.name)));
+        return normalizeList(parsed);
       }
     }
   } catch (e) {
     // fallback
   }
-  return DEFAULT_OUTLET_CONFIGS;
+  return DEFAULT_OUTLET_CONFIGS.map(d => ({ ...d, isActive: true }));
+};
+
+export const getActiveOutletConfigs = (customOutlets?: OutletConfig[]): OutletConfig[] => {
+  return getAllOutletConfigs(customOutlets).filter(o => !o.isDeleted && o.isActive !== false);
 };
 
 export const getActiveOutletNames = (customOutlets?: OutletConfig[]): string[] => {
@@ -87,13 +118,80 @@ export const getActiveOutletNames = (customOutlets?: OutletConfig[]): string[] =
   return configs.map(c => c.name);
 };
 
-export const isOutletActive = (name: string): boolean => {
-  const activeNames = getActiveOutletNames();
-  return activeNames.includes(name);
+export const isOutletInactive = (outletName?: string, customOutlets?: OutletConfig[]): boolean => {
+  const targetKey = normalizeOutletKey(outletName);
+  if (!targetKey) return false;
+  const deletedSet = new Set(getDeletedOutletNames().map(n => normalizeOutletKey(n)));
+  const allConfigs = getAllOutletConfigs(customOutlets);
+  const matched = allConfigs.find(c => normalizeOutletKey(c.name) === targetKey || normalizeOutletKey(c.id) === targetKey);
+  if (matched) {
+    return Boolean(matched.isDeleted) || matched.isActive === false;
+  }
+  return deletedSet.has(targetKey);
+};
+
+export const isOutletActive = (name: string, customOutlets?: OutletConfig[]): boolean => {
+  if (!name) return false;
+  if (isOutletInactive(name, customOutlets)) return false;
+  const activeKeys = new Set(getActiveOutletNames(customOutlets).map(n => normalizeOutletKey(n)));
+  return activeKeys.has(normalizeOutletKey(name));
+};
+
+export const parseStrictDateParts = (dateStr?: string): { year: number; monthIdx: number; day: number } | null => {
+  if (!dateStr || typeof dateStr !== 'string') return null;
+  const s = dateStr.trim();
+  if (!s) return null;
+
+  // Strictly reject bare day numbers like "1".."31"
+  if (/^\d{1,2}$/.test(s)) return null;
+
+  // YYYY-MM-DD or YYYY-M-D or YYYY/MM/DD
+  let m = /^(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:[T\s].*)?$/.exec(s);
+  if (m) {
+    const year = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const day = parseInt(m[3], 10);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, monthIdx: month - 1, day };
+    }
+    return null;
+  }
+
+  // DD/MM/YYYY or DD-MM-YYYY
+  m = /^(\d{1,2})[-/](\d{1,2})[-/](\d{4})(?:[T\s].*)?$/.exec(s);
+  if (m) {
+    const day = parseInt(m[1], 10);
+    const month = parseInt(m[2], 10);
+    const year = parseInt(m[3], 10);
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      return { year, monthIdx: month - 1, day };
+    }
+    return null;
+  }
+
+  return null;
+};
+
+export const isDateInPeriod = (dateStr: string | undefined, year: number, monthIdx: number): boolean => {
+  const parts = parseStrictDateParts(dateStr);
+  if (!parts) return false;
+  return parts.year === year && parts.monthIdx === monthIdx;
+};
+
+export const matchDayInPeriod = (dateStr: string | undefined, day: number, year: number, monthIdx: number): boolean => {
+  const parts = parseStrictDateParts(dateStr);
+  if (!parts) return false;
+  return parts.year === year && parts.monthIdx === monthIdx && parts.day === day;
+};
+
+export const getStrictOutletMonthData = (outletData: any, monthIdx: number | string, _year?: number | string): any => {
+  if (!outletData || typeof outletData !== 'object') return {};
+  const mKey = String(monthIdx);
+  return outletData?.monthlyData?.[mKey] || outletData?.[mKey] || {};
 };
 
 export const getActiveRegionalAreas = (activeNames?: string[]): Record<string, Outlet[]> => {
-  const activeList = activeNames || getActiveOutletNames();
+  const activeList = (activeNames || getActiveOutletNames()).filter(n => !isOutletInactive(n));
   const activeSet = new Set(activeList);
   const areas: Record<string, Outlet[]> = {
     'JAKARTA': [],
@@ -104,7 +202,7 @@ export const getActiveRegionalAreas = (activeNames?: string[]): Record<string, O
   // Populate from active configs first
   const configs = getActiveOutletConfigs();
   configs.forEach(cfg => {
-    if (cfg.isDeleted || !activeSet.has(cfg.name)) return;
+    if (cfg.isDeleted || cfg.isActive === false || !activeSet.has(cfg.name)) return;
     const area = cfg.area || 'JAKARTA';
     const normalizedArea = area.toUpperCase().includes('BEKASI') || area.toUpperCase().includes('CIBUBUR')
       ? 'BEKASI & CIBUBUR'
@@ -121,7 +219,7 @@ export const getActiveRegionalAreas = (activeNames?: string[]): Record<string, O
   Object.entries(REGIONAL_AREAS).forEach(([a, list]) => {
     if (!areas[a]) areas[a] = [];
     list.forEach(o => {
-      if (activeSet.has(o) && !areas[a].includes(o)) {
+      if (activeSet.has(o) && !isOutletInactive(o) && !areas[a].includes(o)) {
         areas[a].push(o);
       }
     });

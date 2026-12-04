@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, Outlet, LedgerItem } from '../types';
-import { OUTLETS, REGIONAL_AREAS, MONTHS, getAreaForOutlet, getActiveOutletNames } from '../constants';
+import { MONTHS, getAreaForOutlet, getActiveOutletNames, getActiveRegionalAreas, isOutletInactive, isDateInPeriod, parseStrictDateParts, getStrictOutletMonthData } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 
@@ -62,6 +62,17 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
   const [viewMode, setViewMode] = useState<'SUMMARY' | 'DAILY_MATRIX' | 'ITEM_RANKING' | 'DETAIL_ITEMS'>('SUMMARY');
   const [matrixDivision, setMatrixDivision] = useState<'ALL' | 'KITCHEN' | 'BAR'>('ALL');
   const [selectedOutletDetail, setSelectedOutletDetail] = useState<CommodityOutletRow | null>(null);
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
 
   React.useEffect(() => {
     if (lockedOutlet) setLocalArea('ALL');
@@ -70,13 +81,16 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const daysInMonth = new Date(selectedYear, selectedMonth + 1, 0).getDate();
+  const activeAreasMap = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
 
   // Compile commodity data for each outlet
   const outletRows: CommodityOutletRow[] = useMemo(() => {
-    const activeNames = lockedOutlet ? [lockedOutlet] : getActiveOutletNames();
+    const activeNames = lockedOutlet
+      ? ((isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted) ? [] : [lockedOutlet])
+      : getActiveOutletNames().filter(n => !isOutletInactive(n) && !allOutletsData?.[n]?.isDeleted);
     return activeNames.map(outletName => {
       const outletMonths = allOutletsData?.[outletName] || {};
-      const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
+      const mData = getStrictOutletMonthData(outletMonths, selectedMonth, selectedYear);
       const fromData = (outletName === data?.outlet || outletName === selectedOutlet) ? (data?.dailyCommodityLedger || {}) : {};
       const commodityLedger: Record<string, LedgerItem[]> = {
         ...(outletMonths.dailyCommodityLedger || {}),
@@ -92,6 +106,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       };
 
       Object.entries(pettyCashLedger).forEach(([dKey, pItems]) => {
+        if (!isDateInPeriod(dKey, selectedYear, selectedMonth)) return;
         if (Array.isArray(pItems)) {
           pItems.forEach(pItem => {
             const cat = String(pItem?.category || '').toLowerCase();
@@ -114,16 +129,21 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
         }
       });
 
-      // MTD Revenue
-      const sales = mData.sales || outletMonths.sales || {};
+      // MTD Revenue (strict date lookup on dailyRecording)
+      const rootSales = outletMonths.sales || {};
+      const sales = mData.sales || {};
+      const dailyRecMap = {
+        ...(outletMonths.dailyRecording || {}),
+        ...(rootSales.dailyRecording || {}),
+        ...(mData.dailyRecording || {}),
+        ...(sales.dailyRecording || {})
+      };
       let mtdRev = 0;
-      if (typeof sales === 'object') {
-        Object.entries(sales).forEach(([dKey, val]: [string, any]) => {
-          if (dKey.startsWith(monthKey) || dKey.startsWith(`${selectedYear}-${selectedMonth + 1}-`)) {
-            mtdRev += Number(val?.totalRevenue || val?.revenue || 0);
-          }
-        });
-      }
+      Object.entries(dailyRecMap).forEach(([dKey, val]: [string, any]) => {
+        if (isDateInPeriod(dKey, selectedYear, selectedMonth) && val && typeof val === 'object') {
+          mtdRev += Number(val?.totalRevenue || val?.revenue || 0);
+        }
+      });
 
       let kitchenSpend = 0;
       let barSpend = 0;
@@ -144,26 +164,10 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       const allItems: CommodityOutletRow['items'] = [];
 
       Object.entries(commodityLedger).forEach(([dateStr, items]) => {
-        const isMatch = (() => {
-          if (dateStr.startsWith(monthKey)) return true;
-          if (dateStr.startsWith(`${selectedYear}-${selectedMonth + 1}-`)) return true;
-          const dt = new Date(dateStr);
-          if (!isNaN(dt.getTime()) && dt.getMonth() === selectedMonth && dt.getFullYear() === selectedYear) return true;
-          const dayNum = Number(dateStr);
-          if (!isNaN(dayNum) && dayNum >= 1 && dayNum <= 31) return true;
-          return false;
-        })();
+        if (!isDateInPeriod(dateStr, selectedYear, selectedMonth) || !Array.isArray(items)) return;
 
-        if (!isMatch || !Array.isArray(items)) return;
-
-        // Parse day number
-        let dayNum = 1;
-        const parts = dateStr.split('-');
-        if (parts.length === 3) dayNum = parseInt(parts[2], 10) || 1;
-        else {
-          const parsed = parseInt(dateStr, 10);
-          if (!isNaN(parsed) && parsed >= 1 && parsed <= 31) dayNum = parsed;
-        }
+        // Parse day number strictly
+        const dayNum = parseStrictDateParts(dateStr)?.day || 1;
 
         items.forEach(it => {
           if (!it) return;
@@ -231,7 +235,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
         items: allItems.sort((a, b) => b.subtotal - a.subtotal)
       };
     });
-  }, [allOutletsData, data, selectedOutlet, lockedOutlet, selectedMonth, selectedYear, monthKey, daysInMonth]);
+  }, [allOutletsData, data, selectedOutlet, lockedOutlet, selectedMonth, selectedYear, monthKey, daysInMonth, outletConfigVersion]);
 
   // Filtered rows
   const filteredRows = useMemo(() => {
@@ -497,7 +501,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
               className="px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none focus:border-amber-400 cursor-pointer"
             >
               <option value="ALL">Semua Area</option>
-              {Object.keys(REGIONAL_AREAS).map(a => (
+              {Object.keys(activeAreasMap).map(a => (
                 <option key={a} value={a}>{a}</option>
               ))}
             </select>

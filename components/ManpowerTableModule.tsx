@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, OutletManpowerData, ManpowerSection, ManpowerSlot, ManpowerSlotStatus, ExternalManpowerEntry, Staff } from '../types';
 import { createDefaultManpowerData, calculateManpowerSummary, generateManpowerWaReport, generateSingleOutletManpowerWaReport, ManpowerWaFillMode, resolveOutletManpowerData } from '../lib/manpowerUtils';
-import { getAreaForOutlet, REGIONAL_AREAS } from '../constants';
+import { getAreaForOutlet, getActiveRegionalAreas } from '../constants';
 import { safeWindow } from '../lib/safeStorage';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -375,7 +375,8 @@ export const ManpowerTableModule: React.FC<Props> = ({
   ) => {
     const allManpower = data.manpowerData || {};
     if (scope === 'AREA') {
-      const areaOutlets = REGIONAL_AREAS[areaName] || [selectedOutlet];
+      const areaMap = getActiveRegionalAreas();
+      const areaOutlets = (areaMap[areaName] && areaMap[areaName].length > 0) ? areaMap[areaName] : [selectedOutlet];
       const outletList = areaOutlets.map(name => {
         const outletData = resolveOutletManpowerData(allManpower, name, monthKey);
         return {

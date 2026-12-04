@@ -1,7 +1,7 @@
 import React, { useState, useMemo } from 'react';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
-import { OUTLETS, REGIONAL_AREAS, getAreaForOutlet, MONTHS } from '../constants';
+import { getActiveOutletNames, getActiveRegionalAreas, isOutletInactive, getAreaForOutlet, MONTHS } from '../constants';
 import { AppState, Outlet } from '../types';
 
 export interface RegionalMatrixReportProps {
@@ -98,13 +98,30 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     { num: 4, label: 'Week 4', range: `Tgl 22 - ${daysInMonth}`, startDay: 22, endDay: daysInMonth }
   ], [daysInMonth]);
 
+  const [outletConfigVersion, setOutletConfigVersion] = useState(0);
+
+  React.useEffect(() => {
+    const handleCfgChange = () => setOutletConfigVersion(v => v + 1);
+    window.addEventListener('appOutletConfigsChanged', handleCfgChange);
+    window.addEventListener('appOutletDeleted', handleCfgChange);
+    return () => {
+      window.removeEventListener('appOutletConfigsChanged', handleCfgChange);
+      window.removeEventListener('appOutletDeleted', handleCfgChange);
+    };
+  }, []);
+
+  const activeAreasMap = useMemo(() => getActiveRegionalAreas(), [outletConfigVersion]);
+
   const sourceOutlets = useMemo(() => {
-    return lockedOutlet ? [lockedOutlet] : OUTLETS;
-  }, [lockedOutlet]);
+    if (lockedOutlet) {
+      return isOutletInactive(lockedOutlet) || allOutletsData?.[lockedOutlet]?.isDeleted ? [] : [lockedOutlet];
+    }
+    return getActiveOutletNames().filter(o => !isOutletInactive(o) && !allOutletsData?.[o]?.isDeleted);
+  }, [lockedOutlet, allOutletsData, outletConfigVersion]);
 
   // Filtered outlets
   const filteredOutlets = useMemo(() => {
-    if (lockedOutlet) return [lockedOutlet];
+    if (lockedOutlet) return sourceOutlets;
     return sourceOutlets.filter(outlet => {
       const area = getAreaForOutlet(outlet);
       if (activeArea !== 'ALL' && area !== activeArea) return false;
@@ -641,9 +658,9 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
                 className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
               >
                 <option value="ALL">Semua Area</option>
-                <option value="JAKARTA">JAKARTA</option>
-                <option value="TANGGERANG">TANGGERANG</option>
-                <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
+                {Object.keys(activeAreasMap).map(areaKey => (
+                  <option key={areaKey} value={areaKey}>{areaKey}</option>
+                ))}
               </select>
 
               {/* Search */}

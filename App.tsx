@@ -1,6 +1,6 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
-import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, OUTLETS, getActiveOutletNames, getStoredCustomSuppliers } from './constants';
+import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
 import { fetchUserData, saveGlobalData, saveOutletData, startRealtimeListener, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, startAllOutletsListener, testConnection } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
@@ -394,9 +394,12 @@ const App: React.FC = () => {
 
       if (resolvedEmail && !isLoggingOutRef.current) {
         const savedOutlet = safeStorage.getItem('BARN_SELECTED_OUTLET') as Outlet;
-        if (savedOutlet && !isLoggingOutRef.current) {
+        if (savedOutlet && !isOutletInactive(savedOutlet) && !isLoggingOutRef.current) {
           handleLogin(resolvedEmail, savedOutlet);
         } else {
+          if (savedOutlet && isOutletInactive(savedOutlet)) {
+            safeStorage.removeItem('BARN_SELECTED_OUTLET');
+          }
           setUser({ email: resolvedEmail, isLoggedIn: false });
         }
       } else {
@@ -704,27 +707,54 @@ const App: React.FC = () => {
     };
   }, []);
 
+  useEffect(() => {
+    const syncOutletControlFromCloud = async () => {
+      try {
+        const outletDocRef = doc(db, 'system_config', 'outlet_control');
+        const outletSnap = await getDoc(outletDocRef);
+        if (outletSnap.exists()) {
+          const data = outletSnap.data();
+          if (Array.isArray(data.outlets) && data.outlets.length > 0) {
+            const normalized = getAllOutletConfigs(data.outlets);
+            saveActiveOutletConfigs(normalized);
+            setOutletConfigVersion(v => v + 1);
+          }
+        }
+      } catch (err) {
+        // ignore offline/unauth fetch failure
+      }
+    };
+    syncOutletControlFromCloud();
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        syncOutletControlFromCloud();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => document.removeEventListener('visibilitychange', handleVisibility);
+  }, []);
+
   const mergedAllOutletsData = useMemo(() => {
     const activeNames = new Set(getActiveOutletNames());
     const merged: Record<string, any> = {};
 
-    // 1. Include all valid outlets from Firestore listener & server sync (allOutletsData)
+    // 1. Include all valid ACTIVE outlets from Firestore listener & server sync (allOutletsData)
     Object.entries(allOutletsData).forEach(([oName, oVal]: [string, any]) => {
-      if (oVal) {
+      if (oVal && !oVal.isDeleted && !isOutletInactive(oName)) {
         merged[oName] = { ...oVal, isDeleted: false };
       }
     });
 
     // 2. Also ensure all configured active outlets exist in merged
     activeNames.forEach(name => {
-      if (!merged[name]) {
+      if (!isOutletInactive(name) && !merged[name]) {
         merged[name] = { monthlyData: {}, isDeleted: false };
       }
     });
 
-    // 3. If user is currently editing an outlet, merge active local state synchronously
+    // 3. If user is currently editing an ACTIVE outlet, merge active local state synchronously
     // so any numbers entered in this outlet instantly reflect on the Regional Page!
-    if (user.selectedOutlet) {
+    if (user.selectedOutlet && !isOutletInactive(user.selectedOutlet)) {
       // Find matching key (exact or case-insensitive)
       const matchedKey = Object.keys(merged).find(
         k => k.trim().toUpperCase() === user.selectedOutlet!.trim().toUpperCase()
@@ -768,7 +798,7 @@ const App: React.FC = () => {
           weeklyOvertime: rawMVal.weeklyOvertime || globalData.weeklyOvertime,
           dailyExternalAudit: rawMVal.dailyExternalAudit || globalData.dailyExternalAudit,
           dailyCPA: rawMVal.dailyCPA || globalData.dailyCPA,
-          dailyGSI: (globalData as any).dailyGSI || rawMVal.dailyGSI || {},
+          dailyGSI: { ...(rawMVal.dailyGSI || {}), ...((globalData as any).dailyGSI || {}) },
           guestComplaints: rawMVal.guestComplaints || globalData.guestComplaints,
           manpowerData: rawMVal.manpowerData || globalData.manpowerData || currentData.manpowerData,
           dailyVoidBills: rawMVal.dailyVoidBills || activeOutletData[mKey]?.dailyVoidBills || {},
@@ -816,7 +846,7 @@ const App: React.FC = () => {
         weeklyOvertime: globalData.weeklyOvertime,
         dailyExternalAudit: globalData.dailyExternalAudit,
         dailyCPA: globalData.dailyCPA,
-        dailyGSI: (globalData as any).dailyGSI || (currentData as any)?.dailyGSI || {},
+        dailyGSI: { ...(activeOutletData[currMonthKey]?.dailyGSI || {}), ...((globalData as any).dailyGSI || {}), ...((currentData as any)?.dailyGSI || {}) },
         guestComplaints: globalData.guestComplaints,
         manpowerData: currentData.manpowerData || globalData.manpowerData,
         dailyVoidBills: (currentData as any).dailyVoidBills || activeOutletData[currMonthKey]?.dailyVoidBills || {},
@@ -883,6 +913,9 @@ const App: React.FC = () => {
       return mergedAllOutletsData;
     }
     const targetOutlet = user.selectedOutlet;
+    if (isOutletInactive(targetOutlet)) {
+      return {};
+    }
     const matchedKey = Object.keys(mergedAllOutletsData || {}).find(
       k => k.trim().toUpperCase() === targetOutlet.trim().toUpperCase()
     );
@@ -890,7 +923,7 @@ const App: React.FC = () => {
     return {
       [targetOutlet]: entry || { ...currentData, outlet: targetOutlet, isDeleted: false }
     };
-  }, [mergedAllOutletsData, user.isLoggedIn, user.selectedOutlet, currentData]);
+  }, [mergedAllOutletsData, user.isLoggedIn, user.selectedOutlet, currentData, outletConfigVersion]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
@@ -2610,6 +2643,9 @@ const App: React.FC = () => {
         onClose={() => setIsOutletControlOpen(false)}
         initialTab={outletControlTab}
         showToast={showToast}
+        onOutletsChange={() => {
+          setOutletConfigVersion(v => v + 1);
+        }}
         onSuppliersChange={(sups) => {
           setGlobalData(prev => ({
             ...prev,
