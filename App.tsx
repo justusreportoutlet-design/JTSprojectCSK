@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
 import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, startRealtimeListener, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, startAllOutletsListener, testConnection } from './services/cloudService';
+import { fetchUserData, saveGlobalData, saveOutletData, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -448,40 +448,10 @@ const App: React.FC = () => {
     if (!user.isLoggedIn && !isPublicView) return;
     const unsubscribe = startNotificationListener((notifs) => {
       setNotifications(notifs);
-      if (notifs.length === 0) {
-        if (seenNotifIdsRef.current === null) {
-          seenNotifIdsRef.current = new Set();
-        }
-        return;
-      }
-
-      if (seenNotifIdsRef.current === null) {
-        seenNotifIdsRef.current = new Set(notifs.map(n => n.id).filter(Boolean));
-        return;
-      }
-
-      const newlyArrived = notifs.filter(n => n.id && !seenNotifIdsRef.current!.has(n.id));
-      if (newlyArrived.length > 0) {
-        newlyArrived.forEach(n => {
-          if (n.id) seenNotifIdsRef.current!.add(n.id);
-        });
-        try {
-          window.dispatchEvent(new CustomEvent('appNotificationReceived', { detail: { notifications: newlyArrived } }));
-          const curOutlet = selectedOutletRef.current;
-          const matchingNotif = newlyArrived.find(n =>
-            !curOutlet || curOutlet === 'ALL' || !n.outlet || n.outlet === 'ALL' ||
-            n.outlet.trim().toUpperCase() === curOutlet.trim().toUpperCase()
-          );
-          if (matchingNotif) {
-            window.dispatchEvent(new CustomEvent('appRemoteOutletUpdate', { detail: { outlet: matchingNotif.outlet || curOutlet } }));
-          }
-        } catch {
-          // ignore
-        }
-      }
+      seenNotifIdsRef.current = new Set(notifs.map(n => n.id).filter(Boolean));
     });
     return unsubscribe;
-  }, [user.isLoggedIn, isPublicView, syncTrigger]);
+  }, [user.isLoggedIn, user.selectedOutlet, isPublicView]);
   
   useEffect(() => {
     if (!globalData.staffList) return;
@@ -1147,8 +1117,9 @@ const App: React.FC = () => {
         }
       }
 
-      // Check for local instant backup before remote fetch to prevent blank/lost data
+      // Check for local instant backup & unsaved draft isolated per outletId
       const localBackupKey = `BARN_LOCAL_BACKUP_${outletKey}`;
+      const outletDraftKey = `BARN_OUTLET_DRAFT_${outletKey}`;
       let localBackupData: any = null;
       const savedBackupStr = safeStorage.getItem(localBackupKey);
       if (savedBackupStr) {
@@ -1156,55 +1127,26 @@ const App: React.FC = () => {
           localBackupData = JSON.parse(savedBackupStr);
         } catch (e) {}
       }
+      let outletDraftData: any = null;
+      const savedDraftStr = safeStorage.getItem(outletDraftKey);
+      if (savedDraftStr) {
+        try {
+          outletDraftData = JSON.parse(savedDraftStr);
+        } catch (e) {}
+      }
 
-      // 2. Fetch authoritative user data from Firestore + Server with 10s safety timeout
-      let didTimeout = false;
+      // 2. Fetch authoritative user data from Firestore once on login/open with 10s safety timeout
       let cloudData: any = await Promise.race([
         fetchUserData(cleanEmail, outletKey),
         new Promise<any>((resolve) => {
           setTimeout(() => {
-            didTimeout = true;
-            console.warn('[handleLogin] fetchUserData timeout, using local fallback while retrying');
+            console.warn('[handleLogin] fetchUserData timeout, using local fallback');
             resolve(null);
           }, 10000);
         })
       ]);
 
-      const hasPending = safeStorage.getItem(`HAS_PENDING_SYNC_${cleanEmail}_${outletKey}`) === 'true';
-
-      if (hasPending) {
-        const pendingGlobalStr = safeStorage.getItem(`PENDING_SYNC_GLOBAL_${cleanEmail}_${outletKey}`);
-        const pendingOutletStr = safeStorage.getItem(`PENDING_SYNC_OUTLET_${cleanEmail}_${outletKey}`);
-        
-        if (pendingGlobalStr || pendingOutletStr) {
-          console.info("[Offline Recovery] Merging pending local data that failed to sync previously.");
-          if (!cloudData) {
-            cloudData = {};
-          }
-          try {
-            if (pendingGlobalStr) {
-              const parsedGlobal = JSON.parse(pendingGlobalStr);
-              Object.keys(parsedGlobal).forEach(fKey => {
-                cloudData[fKey] = parsedGlobal[fKey];
-              });
-            }
-            if (pendingOutletStr) {
-              const parsedOutlet = JSON.parse(pendingOutletStr);
-              Object.keys(parsedOutlet).forEach(mKey => {
-                cloudData[mKey] = {
-                  ...(cloudData[mKey] || {}),
-                  ...parsedOutlet[mKey]
-                };
-              });
-            }
-            showToast("Data tersimpan Anda telah berhasil disinkronkan ke Firebase.", "info");
-          } catch (e) {
-            console.error('[Offline Recovery] Error parsing pending sync data:', e);
-          }
-        }
-      }
-
-      // Only restore from localBackupData if remote cloudData is empty/unavailable (never let stale local backup overwrite newer remote data!)
+      // Only restore from localBackupData if remote cloudData is empty/unavailable
       const hasCloudContent = cloudData && typeof cloudData === 'object' && Object.keys(cloudData).length > 0;
       if (!hasCloudContent && localBackupData) {
         cloudData = {
@@ -1217,23 +1159,101 @@ const App: React.FC = () => {
         cloudData = { ...INITIAL_STATE };
       }
 
-      // If initial fetch timed out, trigger a silent background re-fetch once network responds
-      if (didTimeout) {
-        setTimeout(() => {
+      const cleanCloudSnapshot = cleanOutletDataOfDefaultLogistics(cloudData);
+      const {
+        staffList: sStaffList,
+        leaveRecords: sLeaveRecords,
+        dailyOvertime: sDailyOvertime,
+        weeklyOvertime: sWeeklyOvertime,
+        dailyAttendance: sDailyAttendance,
+        dailyExternalAudit: sDailyExternalAudit,
+        dailyCPA: sDailyCPA,
+        dailyGSI: sDailyGSI,
+        guestComplaints: sGuestComplaints,
+        affiliateHistory: sAffiliateHistory,
+        manpowerData: sManpowerData,
+        customSuppliers: sCustomSuppliers,
+        ...serverRest
+      } = cleanCloudSnapshot;
+
+      const serverGlobalBase: any = {
+        staffList: sStaffList || INITIAL_STATE.staffList,
+        leaveRecords: sLeaveRecords || INITIAL_STATE.leaveRecords,
+        dailyOvertime: sDailyOvertime || INITIAL_STATE.dailyOvertime,
+        weeklyOvertime: sWeeklyOvertime || (INITIAL_STATE as any).weeklyOvertime || {},
+        dailyAttendance: sDailyAttendance || INITIAL_STATE.dailyAttendance,
+        dailyExternalAudit: sDailyExternalAudit || {},
+        dailyCPA: sDailyCPA || {},
+        dailyGSI: sDailyGSI || INITIAL_STATE.dailyGSI || {},
+        guestComplaints: sGuestComplaints || [],
+        affiliateHistory: sAffiliateHistory || [],
+        manpowerData: sManpowerData || {},
+        customSuppliers: sCustomSuppliers || getStoredCustomSuppliers()
+      };
+
+      const globalFieldsList = ['staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints', 'affiliateHistory', 'manpowerData'];
+      const nextGlobalHashes: Record<string, string> = {};
+      globalFieldsList.forEach(field => {
+        nextGlobalHashes[field] = JSON.stringify((serverGlobalBase as any)[field] ?? {});
+      });
+
+      const nextOutletHashes: Record<string, string> = {};
+      Object.keys(serverRest || {}).forEach(monthKey => {
+        nextOutletHashes[monthKey] = JSON.stringify(serverRest[monthKey]);
+      });
+
+      // Merge any unsaved draft or pending sync isolated to this outletId
+      let mergedData: any = { ...cleanCloudSnapshot };
+      const hasPending = safeStorage.getItem(`HAS_PENDING_SYNC_${cleanEmail}_${outletKey}`) === 'true';
+
+      if (hasPending) {
+        const pendingGlobalStr = safeStorage.getItem(`PENDING_SYNC_GLOBAL_${cleanEmail}_${outletKey}`);
+        const pendingOutletStr = safeStorage.getItem(`PENDING_SYNC_OUTLET_${cleanEmail}_${outletKey}`);
+        if (pendingGlobalStr || pendingOutletStr) {
           try {
-            window.dispatchEvent(new CustomEvent('appRemoteOutletUpdate', { detail: { outlet: outletKey } }));
-          } catch {}
-        }, 1500);
+            if (pendingGlobalStr) {
+              const parsedGlobal = JSON.parse(pendingGlobalStr);
+              Object.keys(parsedGlobal).forEach(fKey => {
+                mergedData[fKey] = parsedGlobal[fKey];
+              });
+            }
+            if (pendingOutletStr) {
+              const parsedOutlet = JSON.parse(pendingOutletStr);
+              Object.keys(parsedOutlet).forEach(mKey => {
+                mergedData[mKey] = {
+                  ...(mergedData[mKey] || {}),
+                  ...parsedOutlet[mKey]
+                };
+              });
+            }
+          } catch (e) {
+            console.error('[Offline Recovery] Error parsing pending sync data:', e);
+          }
+        }
       }
 
-      if (cloudData) {
-        // Clean old/uninputted default logistics items permanently from fetched data
-        cloudData = cleanOutletDataOfDefaultLogistics(cloudData);
+      if (outletDraftData && typeof outletDraftData === 'object') {
+        if (outletDraftData.globalData && typeof outletDraftData.globalData === 'object') {
+          Object.keys(outletDraftData.globalData).forEach(fKey => {
+            mergedData[fKey] = outletDraftData.globalData[fKey];
+          });
+        }
+        if (outletDraftData.outletMonthlyData && typeof outletDraftData.outletMonthlyData === 'object') {
+          Object.keys(outletDraftData.outletMonthlyData).forEach(mKey => {
+            mergedData[mKey] = {
+              ...(mergedData[mKey] || {}),
+              ...outletDraftData.outletMonthlyData[mKey]
+            };
+          });
+        }
+      }
 
-        // Clean staffList in cloudData if exists
-        if (cloudData.staffList) {
+      if (mergedData) {
+        mergedData = cleanOutletDataOfDefaultLogistics(mergedData);
+
+        if (mergedData.staffList) {
           const seen = new Set();
-          cloudData.staffList = cloudData.staffList
+          mergedData.staffList = mergedData.staffList
             .sort(sortStaffList)
             .filter((s: any) => {
               if (seen.has(s.id)) return false;
@@ -1260,7 +1280,7 @@ const App: React.FC = () => {
           manpowerData,
           customSuppliers,
           ...rest
-        } = cloudData;
+        } = mergedData;
         
         const hydratedGlobal: any = {
           staffList: staffList || INITIAL_STATE.staffList,
@@ -1277,22 +1297,10 @@ const App: React.FC = () => {
           customSuppliers: customSuppliers || getStoredCustomSuppliers()
         };
 
+        lastSyncedGlobal.current = nextGlobalHashes;
+        lastSyncedOutlet.current = nextOutletHashes;
         setGlobalDataState(hydratedGlobal);
         setOutletMonthlyData(rest || {});
-
-        // Build initial sync hashes accurately to avoid spurious autosave right after login
-        const globalFieldsList = ['staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints', 'affiliateHistory', 'manpowerData'];
-        const nextGlobalHashes: Record<string, string> = {};
-        globalFieldsList.forEach(field => {
-          nextGlobalHashes[field] = JSON.stringify((hydratedGlobal as any)[field] ?? {});
-        });
-        lastSyncedGlobal.current = nextGlobalHashes;
-
-        const nextOutletHashes: Record<string, string> = {};
-        Object.keys(rest || {}).forEach(monthKey => {
-          nextOutletHashes[monthKey] = JSON.stringify(rest[monthKey]);
-        });
-        lastSyncedOutlet.current = nextOutletHashes;
         isHydrated.current = true;
       }
     } catch (loginError) {
@@ -1401,6 +1409,15 @@ const App: React.FC = () => {
         lastSyncedOutlet.current[monthKey] = JSON.stringify(outletMonthlyData[monthKey]);
       });
       persistSyncedHashes();
+      try {
+        const emailKey = user.email!.toLowerCase();
+        const outletKey = user.selectedOutlet!;
+        safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
+        safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
+        safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
+        safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
+        window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
+      } catch {}
 
       setSyncStatus('online');
       showToast("Data berhasil disinkronkan ke database server.", "success");
@@ -1483,10 +1500,15 @@ const App: React.FC = () => {
       return;
     }
 
-    // SAVE LATEST LOCAL changes to survive sudden offline/quota events or browser close
+    // SAVE LATEST LOCAL draft & pending changes per outletId to survive refresh/offline/browser close
     try {
       const emailKey = user.email!.toLowerCase();
       const outletKey = user.selectedOutlet!;
+      safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletKey}`, JSON.stringify({
+        globalData,
+        outletMonthlyData,
+        timestamp: Date.now()
+      }));
       safeStorage.setItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`, JSON.stringify(globalData));
       safeStorage.setItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`, JSON.stringify(outletMonthlyData));
       safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'true');
@@ -1565,13 +1587,15 @@ const App: React.FC = () => {
         setSyncStatus('online');
         persistSyncedHashes();
         
-        // Clear pending items only after Firestore confirms persistence
+        // Clear draft & pending items only after Firestore confirms persistence
         try {
           const emailKey = user.email!.toLowerCase();
           const outletKey = user.selectedOutlet!;
+          safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
           safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
           safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
           safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
+          window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
         } catch (e) {
           // Ignore
         }
@@ -1656,19 +1680,11 @@ const App: React.FC = () => {
     };
   }, [user.isLoggedIn]);
 
-  // Auto-refresh when the app becomes visible/active again (especially useful on mobile browsers and tablets which suspend tabs)
+  // Flush uncommitted local changes when tab hides; never auto-refresh/overwrite outlet forms on tab switch
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'visible') {
-        // Automatically flush any uncommitted local inputs to prevent data loss
-        if (flushPendingSyncRef.current) {
-          flushPendingSyncRef.current().catch(() => {});
-        }
-        fetchAllOutletsData().then(initialData => {
-          if (initialData && Object.keys(initialData).length > 0) {
-            setAllOutletsData(prev => ({ ...prev, ...initialData }));
-          }
-        }).catch(() => {});
+      if (document.visibilityState === 'hidden' && flushPendingSyncRef.current) {
+        flushPendingSyncRef.current().catch(() => {});
       }
     };
 
@@ -1676,168 +1692,6 @@ const App: React.FC = () => {
     return () => {
       document.removeEventListener('visibilitychange', handleVisibilityChange);
     };
-  }, [user.isLoggedIn, user.email, user.selectedOutlet]);
-
-  useEffect(() => {
-    if (!user.isLoggedIn || !user.email || !user.selectedOutlet) return;
-    const unsubscribe = startRealtimeListener(
-      user.email, 
-      user.selectedOutlet,
-      (newData) => {
-        const {
-          staffList, leaveRecords, dailyOvertime, weeklyOvertime, manpowerData,
-          dailyAttendance, dailyExternalAudit, dailyCPA, dailyGSI,
-          guestComplaints, affiliateHistory, ...rest
-        } = newData;
-        
-        const globalFields = [
-          'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'manpowerData',
-          'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'dailyGSI',
-          'guestComplaints', 'affiliateHistory'
-        ];
-
-        setGlobalDataState(prev => {
-          let hasChange = false;
-          const nextGlobal = { ...prev };
-
-          globalFields.forEach(field => {
-            const cloudVal = newData[field];
-            if (cloudVal === undefined) return;
-
-            const cloudHash = JSON.stringify(cloudVal);
-            const localHash = JSON.stringify(prev[field]);
-
-            const lastSyncedHash = lastSyncedGlobal.current[field];
-            const isLocalDirty = lastSyncedHash !== undefined && localHash !== lastSyncedHash;
-
-            if (cloudHash !== lastSyncedHash) {
-              if (!isLocalDirty) {
-                // Local state is clean/in sync with last known server state: adopt server state 100% to handle deletions, modifications, etc.
-                nextGlobal[field] = cloudVal;
-                lastSyncedGlobal.current[field] = cloudHash;
-                hasChange = true;
-              }
-              // If local state is dirty (has uncommitted edits/deletions), do NOT merge old cloud data over it,
-              // as that resurrects deleted records! Local changes will sync to server authoritatively.
-            }
-          });
-
-          if (hasChange && nextGlobal.staffList) {
-            const seen = new Set();
-            nextGlobal.staffList = nextGlobal.staffList
-              .sort(sortStaffList)
-              .filter((s: any) => {
-                if (seen.has(s.id)) return false;
-                seen.add(s.id);
-                return true;
-              });
-          }
-
-          if (hasChange) {
-            try {
-              const emailKey = user.email!.toLowerCase();
-              const outletKey = user.selectedOutlet!;
-              safeStorage.setItem(`BARN_LAST_SYNCED_GLOBAL_${emailKey}_${outletKey}`, JSON.stringify(lastSyncedGlobal.current));
-            } catch (e) {
-              // Ignore
-            }
-          }
-
-          return hasChange ? nextGlobal : prev;
-        });
-
-        setOutletMonthlyData(prev => {
-          let hasChange = false;
-          const nextOutlet = { ...prev };
-
-          Object.keys(rest).forEach(monthKey => {
-            // Only process valid numeric month keys 0..11
-            if (isNaN(parseInt(monthKey, 10)) || parseInt(monthKey, 10) < 0 || parseInt(monthKey, 10) > 11) return;
-
-            let cloudVal = rest[monthKey];
-            if (cloudVal === undefined) return;
-
-            // Clean old/uninputted default logistics items permanently
-            if (cloudVal.logisticItems) {
-              cloudVal = {
-                ...cloudVal,
-                logisticItems: cleanLogisticItemsList(cloudVal.logisticItems)
-              };
-            }
-
-            const cloudHash = JSON.stringify(cloudVal);
-            const localHash = JSON.stringify(prev[monthKey] || {});
-
-            const lastSyncedHash = lastSyncedOutlet.current[monthKey];
-            const isLocalDirty = lastSyncedHash !== undefined && localHash !== lastSyncedHash;
-
-            if (cloudHash !== lastSyncedHash) {
-              if (!isLocalDirty) {
-                // Local state is clean: overwrite month data entirely to respect additions, edits, and deletions
-                nextOutlet[monthKey] = cloudVal;
-                lastSyncedOutlet.current[monthKey] = cloudHash;
-                hasChange = true;
-              } else {
-                // Local state is partially dirty: perform smart field-level merge like a spreadsheet
-                let lastSyncedMonthObj: any = {};
-                try {
-                  if (lastSyncedHash) lastSyncedMonthObj = JSON.parse(lastSyncedHash);
-                } catch (e) {}
-
-                const currentMonthObj = prev[monthKey] || {};
-                const mergedMonth: Record<string, any> = { ...currentMonthObj };
-                let fieldChanged = false;
-
-                Object.keys(cloudVal).forEach(fKey => {
-                  const cloudF = cloudVal[fKey];
-                  const localF = currentMonthObj[fKey];
-                  const lastSyncedF = lastSyncedMonthObj[fKey];
-
-                  const cloudFHash = JSON.stringify(cloudF);
-                  const localFHash = JSON.stringify(localF);
-                  const lastSyncedFHash = JSON.stringify(lastSyncedF);
-
-                  // If user did not modify this particular feature, adopt the cloud update immediately
-                  if (cloudFHash !== lastSyncedFHash) {
-                    if (localFHash === lastSyncedFHash || lastSyncedFHash === undefined) {
-                      mergedMonth[fKey] = cloudF;
-                      fieldChanged = true;
-                    }
-                  }
-                });
-
-                if (fieldChanged) {
-                  nextOutlet[monthKey] = mergedMonth;
-                  lastSyncedOutlet.current[monthKey] = cloudHash;
-                  hasChange = true;
-                }
-              }
-            }
-          });
-
-          if (hasChange) {
-            try {
-              const emailKey = user.email!.toLowerCase();
-              const outletKey = user.selectedOutlet!;
-              safeStorage.setItem(`BARN_LAST_SYNCED_OUTLET_${emailKey}_${outletKey}`, JSON.stringify(lastSyncedOutlet.current));
-            } catch (e) {
-              // Ignore
-            }
-          }
-
-          return hasChange ? nextOutlet : prev;
-        });
-      },
-      (status) => {
-        setSyncStatus(prev => {
-          if (prev === 'syncing') return prev;
-          if (status === 'connected') return 'online';
-          if (status === 'disconnected') return 'offline';
-          return prev;
-        });
-      }
-    );
-    return unsubscribe;
   }, [user.isLoggedIn, user.email, user.selectedOutlet]);
 
   useEffect(() => {
@@ -2274,21 +2128,20 @@ const App: React.FC = () => {
       return;
     }
 
+    let isCancelled = false;
     setIsAllOutletsLoading(true);
     fetchAllOutletsData().then(initialData => {
+      if (isCancelled) return;
       if (initialData && Object.keys(initialData).length > 0) {
         setAllOutletsData(prev => ({ ...prev, ...initialData }));
-        setIsAllOutletsLoading(false);
         setSyncStatus('online');
       }
-    }).catch(console.error);
-
-    const unsubscribe = startAllOutletsListener((results) => {
-      setAllOutletsData(results);
-      setIsAllOutletsLoading(false);
-      setSyncStatus('online');
+    }).catch(console.error).finally(() => {
+      if (!isCancelled) setIsAllOutletsLoading(false);
     });
-    return unsubscribe;
+    return () => {
+      isCancelled = true;
+    };
   }, [isAuthReady, user.isLoggedIn, isPublicView]);
 
   // Automatically fetch fresh data from all outlets when Regional page is opened (only in unlocked Regional mode)

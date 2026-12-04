@@ -320,9 +320,8 @@ export function startNotificationListener(onUpdate: (notifications: Notification
   if (!checkQuota()) return () => {};
   
   let isSubscribed = true;
-  const fetchNotifs = async (force: boolean = false) => {
+  const fetchNotifsOnce = async () => {
     if (!isSubscribed) return;
-    if (!force && typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
     try {
       const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
       const q = query(notifRef, orderBy("timestamp", "desc"), limit(10));
@@ -347,27 +346,14 @@ export function startNotificationListener(onUpdate: (notifications: Notification
         onUpdate(notifs);
       }
     } catch {
-      // Ignore background notification polling errors
+      // Ignore one-shot notification fetch errors
     }
   };
 
-  fetchNotifs(true);
-  const interval = setInterval(() => fetchNotifs(false), 30000);
-  const handleVis = () => {
-    if (document.visibilityState === 'visible' && isSubscribed) {
-      fetchNotifs(true);
-    }
-  };
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVis);
-  }
+  fetchNotifsOnce();
 
   return () => {
     isSubscribed = false;
-    clearInterval(interval);
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', handleVis);
-    }
   };
 }
 
@@ -1210,62 +1196,23 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
 
 export function startAllOutletsListener(onUpdate: (data: Record<string, any>) => void) {
   let isSubscribed = true;
-  let lastKnownHash = '';
-  let isPolling = false;
 
-  const pollCombinedSync = async (forceCheck: boolean = false) => {
-    if (!isSubscribed || isPolling) return;
-    if (!forceCheck && typeof document !== 'undefined' && document.visibilityState === 'hidden') {
-      return;
-    }
-    isPolling = true;
+  const fetchOnce = async () => {
+    if (!isSubscribed) return;
     try {
       const processed = await fetchAllOutletsData();
       if (processed && Object.keys(processed).length > 0 && isSubscribed) {
-        const newHash = JSON.stringify(processed);
-        if (newHash !== lastKnownHash) {
-          lastKnownHash = newHash;
-          onUpdate(processed);
-        }
+        onUpdate(processed);
       }
     } catch {
-      // Ignore background poll errors
-    } finally {
-      isPolling = false;
+      // Ignore fetch errors
     }
   };
 
-  pollCombinedSync(true);
-  const pollInterval = setInterval(() => pollCombinedSync(false), 20000);
-
-  const handleVisibilityChange = () => {
-    if (document.visibilityState === 'visible' && isSubscribed) {
-      pollCombinedSync(true);
-    }
-  };
-  const handleRemotePulse = () => {
-    if (isSubscribed) {
-      pollCombinedSync(true);
-    }
-  };
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-  }
-  if (typeof window !== 'undefined') {
-    window.addEventListener('appNotificationReceived', handleRemotePulse);
-    window.addEventListener('appRemoteOutletUpdate', handleRemotePulse);
-  }
+  fetchOnce();
 
   const cleanup = () => {
     isSubscribed = false;
-    clearInterval(pollInterval);
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('appNotificationReceived', handleRemotePulse);
-      window.removeEventListener('appRemoteOutletUpdate', handleRemotePulse);
-    }
   };
 
   activeListeners.push(cleanup);
@@ -1282,11 +1229,9 @@ export function startRealtimeListener(
   onStatusChange?: (status: 'connected' | 'disconnected' | 'reconnecting') => void
 ) {
   let isSubscribed = true;
-  let isFetching = false;
 
-  const fetchData = async () => {
-    if (!isSubscribed || isFetching) return;
-    isFetching = true;
+  const fetchDataOnce = async () => {
+    if (!isSubscribed) return;
     try {
       const combined = await fetchSingleOutletCombined(outletId);
       if (combined?.data && isSubscribed) {
@@ -1295,45 +1240,14 @@ export function startRealtimeListener(
       onStatusChange?.('connected');
     } catch (error) {
       handleFirestoreError(error, OperationType.GET, `${COLLECTION_NAME}/${outletId}`);
-    } finally {
-      isFetching = false;
     }
   };
 
-  fetchData();
+  fetchDataOnce();
   onStatusChange?.('connected');
-
-  const handleRemoteOutletUpdate = (e: any) => {
-    const targetOutlet = e?.detail?.outlet;
-    if (
-      isSubscribed &&
-      (!targetOutlet || targetOutlet === 'ALL' || targetOutlet.trim().toUpperCase() === outletId.trim().toUpperCase())
-    ) {
-      fetchData();
-    }
-  };
-
-  const handleVisibilityChange = () => {
-    if (typeof document !== 'undefined' && document.visibilityState === 'visible' && isSubscribed) {
-      fetchData();
-    }
-  };
-
-  if (typeof window !== 'undefined') {
-    window.addEventListener('appRemoteOutletUpdate', handleRemoteOutletUpdate);
-  }
-  if (typeof document !== 'undefined') {
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-  }
 
   const cleanup = () => {
     isSubscribed = false;
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('appRemoteOutletUpdate', handleRemoteOutletUpdate);
-    }
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    }
   };
 
   activeListeners.push(cleanup);

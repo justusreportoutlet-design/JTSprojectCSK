@@ -461,12 +461,16 @@ const SalesModule: React.FC<Props> = ({
 
       const discounts = calculateDiscounts(nextBatch);
 
-      return {
+      const resultBatch = {
         ...nextBatch,
         discountLunch: discounts.discountLunch,
         discountDinner: discounts.discountDinner,
         totalDiscount: discounts.totalDiscount
       };
+      try {
+        localStorage.setItem(salesDraftKey, JSON.stringify(resultBatch));
+      } catch {}
+      return resultBatch;
     });
   };
 
@@ -543,6 +547,11 @@ const SalesModule: React.FC<Props> = ({
     totalDiscount: 0,
     promoBankEntries: {} as Record<string, any>,
   };
+
+  const salesDraftKey = useMemo(() => {
+    const outletKey = (filters.outlet || 'OUTLET').trim() || 'OUTLET';
+    return `BARN_SALES_FORM_DRAFT_${outletKey}_${filters.startDate}`;
+  }, [filters.outlet, filters.startDate]);
 
   const [localBatch, setLocalBatch] = useState(INITIAL_BATCH);
 
@@ -1174,14 +1183,26 @@ const SalesModule: React.FC<Props> = ({
         next.discDinnerBankMega = Number(next.bankMegaRevenueDinner) || 0;
       }
 
+      try {
+        localStorage.setItem(salesDraftKey, JSON.stringify(next));
+      } catch {}
       return next;
     });
   };
 
   useEffect(() => {
-    // When date changes or data is updated, pre-fill the form with existing data if available
-    // and if we are NOT currently submitting
+    // When date changes or data is updated, load unsaved draft for this outlet+date first if available
     if (!isSubmitting) {
+      try {
+        const rawDraft = localStorage.getItem(salesDraftKey);
+        if (rawDraft) {
+          const parsedDraft = JSON.parse(rawDraft);
+          if (parsedDraft && typeof parsedDraft === 'object') {
+            setLocalBatch(parsedDraft);
+            return;
+          }
+        }
+      } catch {}
       // Find latest non-empty names in the current month to make them sticky
       const monthPrefix = filters.startDate.substring(0, 7);
       const configuredNames = data.monthlyDiscountNames?.[monthPrefix] || {};
@@ -1327,6 +1348,7 @@ const SalesModule: React.FC<Props> = ({
     }
   }, [
     filters.startDate,
+    salesDraftKey,
     storedDailyRecord,
     isSubmitting,
     isEditing,
@@ -1377,6 +1399,10 @@ const SalesModule: React.FC<Props> = ({
         }, true);
 
         try {
+          localStorage.removeItem(salesDraftKey);
+        } catch {}
+
+        try {
           window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { date: filters.startDate, deletedAll: true } }));
           window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { date: filters.startDate, deletedAll: true } }));
         } catch (e) {}
@@ -1423,6 +1449,10 @@ const SalesModule: React.FC<Props> = ({
           todayRevenue: 0,
           todayCovers: 0,
         }, true);
+
+        try {
+          localStorage.removeItem(salesDraftKey);
+        } catch {}
 
         try {
           window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { date: filters.startDate, deleted: true } }));
@@ -1784,6 +1814,10 @@ const SalesModule: React.FC<Props> = ({
       todayDiscLunchBankMega: Number(updatedBankMegaRevenueLunch) || 0,
       todayDiscDinnerBankMega: Number(updatedBankMegaRevenueDinner) || 0,
     }, true);
+
+    try {
+      localStorage.removeItem(salesDraftKey);
+    } catch {}
 
     try {
       window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { record: updatedRecord, date: filters.startDate } }));
