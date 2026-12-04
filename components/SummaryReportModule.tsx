@@ -11,6 +11,7 @@ interface Props {
   data: AppState;
   allMonthlyData?: Record<string, AppState> | Record<string, Record<string, AppState>> | any;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   isRegionalView?: boolean;
   filters?: {
     month?: string;
@@ -30,7 +31,8 @@ const MONTH_NAMES = [
 export const SummaryReportModule: React.FC<Props> = ({
   data,
   allMonthlyData,
-  selectedOutlet: propSelectedOutlet,
+  selectedOutlet: rawPropSelectedOutlet,
+  lockedOutlet,
   isRegionalView = false,
   filters,
   showToast
@@ -42,20 +44,27 @@ export const SummaryReportModule: React.FC<Props> = ({
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
 
-  // In outlet mode (isRegionalView=false), strictly lock to propSelectedOutlet (outlet logged in)
-  const defaultOutlet = isRegionalView 
-    ? (propSelectedOutlet || 'ALL')
-    : (propSelectedOutlet || 'SH THE BARN');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const propSelectedOutlet = lockedOutlet || rawPropSelectedOutlet;
+
+  // In outlet mode (isRegionalView=false) or lockedOutlet mode, strictly lock to outlet
+  const defaultOutlet = isOutletLocked
+    ? (lockedOutlet as string)
+    : isRegionalView 
+      ? (propSelectedOutlet || 'ALL')
+      : (propSelectedOutlet || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
 
   React.useEffect(() => {
-    if (!isRegionalView && propSelectedOutlet) {
+    if (lockedOutlet) {
+      setActiveOutlet(lockedOutlet);
+    } else if (!isRegionalView && propSelectedOutlet) {
       setActiveOutlet(propSelectedOutlet);
     } else if (isRegionalView) {
       setActiveOutlet(propSelectedOutlet || 'ALL');
     }
-  }, [propSelectedOutlet, isRegionalView]);
+  }, [lockedOutlet, propSelectedOutlet, isRegionalView]);
 
   const [activeSection, setActiveSection] = useState<'ALL' | 'REKAPAN_SUMMARY' | 'RATIOS' | 'COGS' | 'EXPENSES' | 'ENERGY' | 'FLOOR' | 'SUPPLIER' | 'LEDGERS' | 'MATRIX'>('ALL');
 
@@ -161,12 +170,14 @@ export const SummaryReportModule: React.FC<Props> = ({
     return { total, count, items };
   };
 
-  // Calculate detailed summary per outlet (Strictly single outlet for login session, or all outlets for Regional)
+  // Calculate detailed summary per outlet (Strictly single outlet for login session / lockedOutlet, or all outlets for Regional)
   const outletSummaries = useMemo(() => {
     const allKnownOutlets = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]));
-    const targetOutlets = isRegionalView
-      ? (activeOutlet === 'ALL' || !activeOutlet ? allKnownOutlets : [activeOutlet])
-      : [activeOutlet];
+    const targetOutlets = lockedOutlet
+      ? [lockedOutlet]
+      : isRegionalView
+        ? (activeOutlet === 'ALL' || !activeOutlet ? allKnownOutlets : [activeOutlet])
+        : [activeOutlet];
 
     return targetOutlets.map(outletName => {
       const state = getOutletMonthState(outletName);
@@ -405,9 +416,11 @@ export const SummaryReportModule: React.FC<Props> = ({
     };
   }, [outletSummaries]);
 
-  // Aggregated summary recap items for ALL OUTLETS
+  // Aggregated summary recap items (scoped to lockedOutlet if locked)
   const allOutletsRecapItems = useMemo<OutletSummaryRecapItem[]>(() => {
-    const allKnownOutlets = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]));
+    const allKnownOutlets = lockedOutlet
+      ? [lockedOutlet]
+      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allMonthlyData || {})]));
     return allKnownOutlets.map((outletName, idx) => {
       const state = getOutletMonthState(outletName);
       
@@ -1431,15 +1444,15 @@ export const SummaryReportModule: React.FC<Props> = ({
 
         {/* Filter Month, Year & Action Buttons */}
         <div className="flex flex-wrap items-center gap-3">
-          {/* Active Outlet Badge (Single Outlet Mode for Logged-in User) */}
-          {!isRegionalView && (
+          {/* Active Outlet Badge (Single Outlet Mode for Logged-in User or Locked Outlet) */}
+          {(!isRegionalView || isOutletLocked) && (
             <div className="flex items-center gap-2.5 px-4 py-2 rounded-2xl bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 shadow-sm">
               <div className="w-6 h-6 rounded-lg bg-indigo-500/20 flex items-center justify-center text-indigo-400 text-xs">
                 <i className="fas fa-store"></i>
               </div>
               <div>
                 <span className="text-[9px] font-black text-slate-400 block uppercase tracking-wider leading-none">Outlet Aktif</span>
-                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{activeOutlet}</span>
+                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{lockedOutlet || activeOutlet}</span>
               </div>
             </div>
           )}
@@ -1488,8 +1501,8 @@ export const SummaryReportModule: React.FC<Props> = ({
         </div>
       </div>
 
-      {/* OUTLET SELECTOR PILLS (HANYA DITAMPILKAN DI HALAMAN REGIONAL) */}
-      {isRegionalView && (
+      {/* OUTLET SELECTOR PILLS (HANYA DITAMPILKAN DI HALAMAN REGIONAL TERBUKA) */}
+      {isRegionalView && !isOutletLocked && (
         <div className="flex flex-wrap gap-2 bg-slate-900/40 p-2.5 rounded-2xl border border-white/5 no-print">
           <button
             onClick={() => setActiveOutlet('ALL')}
@@ -1548,14 +1561,16 @@ export const SummaryReportModule: React.FC<Props> = ({
       </div>
 
       <div id={reportId} className="space-y-8">
-        {/* DEDICATED TABEL REKAPAN SUMMARY REPORT (ALL OUTLETS) */}
+        {/* DEDICATED TABEL REKAPAN SUMMARY REPORT */}
         {(activeSection === 'ALL' || activeSection === 'REKAPAN_SUMMARY') && (isRegionalView || activeOutlet === 'ALL') && (
           <RegionalSummaryReportRecapTable
             items={allOutletsRecapItems}
             monthName={monthName}
             selectedYear={selectedYear}
             selectedMonth={selectedMonth}
-            onSelectOutlet={(o) => setActiveOutlet(o)}
+            selectedOutlet={lockedOutlet || activeOutlet}
+            lockedOutlet={lockedOutlet}
+            onSelectOutlet={isOutletLocked ? undefined : (o) => setActiveOutlet(o)}
             showToast={showToast}
           />
         )}
@@ -2156,17 +2171,19 @@ export const SummaryReportModule: React.FC<Props> = ({
                   <i className="fas fa-list"></i>
                   Daftar & Analisis Item
                 </button>
-                <button
-                  onClick={() => setMatrixViewMode('OUTLET_PIVOT')}
-                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
-                    matrixViewMode === 'OUTLET_PIVOT'
-                      ? 'bg-cyan-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <i className="fas fa-border-all"></i>
-                  Matriks Outlet Pivot
-                </button>
+                {!isOutletLocked && (
+                  <button
+                    onClick={() => setMatrixViewMode('OUTLET_PIVOT')}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all flex items-center gap-2 ${
+                      matrixViewMode === 'OUTLET_PIVOT'
+                        ? 'bg-cyan-600 text-white shadow-md'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    <i className="fas fa-border-all"></i>
+                    Matriks Outlet Pivot
+                  </button>
+                )}
               </div>
             </div>
 
@@ -2455,10 +2472,10 @@ export const SummaryReportModule: React.FC<Props> = ({
             )}
 
             {/* VIEW MODE 2: OUTLET PIVOT MATRIX TABLE */}
-            {matrixViewMode === 'OUTLET_PIVOT' && (
+            {matrixViewMode === 'OUTLET_PIVOT' && !isOutletLocked && (
               <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/90 shadow-xl">
                 {(() => {
-                  const pivotOutlets = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet];
+                  const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet]);
                   return (
                     <table className="w-full text-left text-xs border-collapse">
                       <thead>

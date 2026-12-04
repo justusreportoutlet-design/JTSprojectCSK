@@ -187,6 +187,7 @@ const App: React.FC = () => {
 
   const [activeModule, setActiveModule] = useState<ModuleType>(() => {
     const saved = safeStorage.getItem('BARN_ACTIVE_MODULE');
+    if (saved === 'PROJECT_REPORT') return ModuleType.DASHBOARD;
     return (saved as ModuleType) || ModuleType.REGIONAL_REPORT;
   });
   const [activeRMTab, setActiveRMTab] = useState<any>(() => {
@@ -876,6 +877,20 @@ const App: React.FC = () => {
     }
     return merged;
   }, [allOutletsData, user.selectedOutlet, outletMonthlyData, globalData, currentData, filters.month, outletConfigVersion]);
+
+  const outletRegionalData = useMemo(() => {
+    if (!user.isLoggedIn || !user.selectedOutlet || user.selectedOutlet === 'ALL') {
+      return mergedAllOutletsData;
+    }
+    const targetOutlet = user.selectedOutlet;
+    const matchedKey = Object.keys(mergedAllOutletsData || {}).find(
+      k => k.trim().toUpperCase() === targetOutlet.trim().toUpperCase()
+    );
+    const entry = matchedKey ? mergedAllOutletsData[matchedKey] : mergedAllOutletsData[targetOutlet];
+    return {
+      [targetOutlet]: entry || { ...currentData, outlet: targetOutlet, isDeleted: false }
+    };
+  }, [mergedAllOutletsData, user.isLoggedIn, user.selectedOutlet, currentData]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
@@ -2112,9 +2127,9 @@ const App: React.FC = () => {
     return unsubscribe;
   }, [isAuthReady, user.isLoggedIn, isPublicView]);
 
-  // Automatically fetch fresh data from all outlets when Regional page is opened
+  // Automatically fetch fresh data from all outlets when Regional page is opened (only in unlocked Regional mode)
   useEffect(() => {
-    if (activeModule === ModuleType.REGIONAL_REPORT) {
+    if (activeModule === ModuleType.REGIONAL_REPORT && !(user.isLoggedIn && user.selectedOutlet && user.selectedOutlet !== 'ALL')) {
       setIsAllOutletsLoading(true);
       fetchAllOutletsData().then(fresh => {
         if (fresh && Object.keys(fresh).length > 0) {
@@ -2124,7 +2139,7 @@ const App: React.FC = () => {
         setIsAllOutletsLoading(false);
       });
     }
-  }, [activeModule]);
+  }, [activeModule, user.isLoggedIn, user.selectedOutlet]);
 
   const handleRefreshRegional = useCallback(async () => {
     setIsAllOutletsLoading(true);
@@ -2224,7 +2239,8 @@ const App: React.FC = () => {
               onSelect={handleModuleSelect} 
               isAdmin={isAdmin} 
               onToggleFS={toggleFullScreen} 
-              onOpenLogisticsInput={() => setShowLogisticsInputModal(true)} 
+              onOpenLogisticsInput={() => setShowLogisticsInputModal(true)}
+              selectedOutlet={user.selectedOutlet}
             />
           );
         case ModuleType.SALES:
@@ -2410,11 +2426,12 @@ const App: React.FC = () => {
             onUpdate={updateFullState}
             showToast={showToast}
           />;
-        case ModuleType.REGIONAL_REPORT:
+        case ModuleType.REGIONAL_REPORT: {
+          const isOutletLocked = Boolean(user.isLoggedIn && user.selectedOutlet && user.selectedOutlet !== 'ALL');
           return <RegionalManagerModule 
             data={currentData} 
-            allOutletsData={mergedAllOutletsData}
-            isLoading={isAllOutletsLoading}
+            allOutletsData={isOutletLocked ? outletRegionalData : mergedAllOutletsData}
+            isLoading={isOutletLocked ? false : isAllOutletsLoading}
             selectedMonth={filters.month !== undefined && !isNaN(parseInt(filters.month)) ? parseInt(filters.month) : new Date().getMonth()}
             selectedYear={filters.year !== undefined && !isNaN(parseInt(filters.year)) ? parseInt(filters.year) : new Date().getFullYear()}
             onPeriodChange={(m, y) => {
@@ -2429,8 +2446,10 @@ const App: React.FC = () => {
             onRefresh={handleRefreshRegional}
             showToast={showToast}
             onUpdate={updateCurrentData}
-            selectedOutlet=""
+            selectedOutlet={isOutletLocked ? user.selectedOutlet : ''}
+            lockedOutlet={isOutletLocked ? user.selectedOutlet : undefined}
           />;
+        }
         case ModuleType.TUTORIAL:
           return <TutorialModule 
             onSelectModule={handleModuleSelect}
@@ -2453,7 +2472,7 @@ const App: React.FC = () => {
             }}
           />;
         default:
-          return <Dashboard onSelect={handleModuleSelect} isAdmin={isAdmin} />;
+          return <Dashboard onSelect={handleModuleSelect} isAdmin={isAdmin} selectedOutlet={user.selectedOutlet} />;
       }
     })();
 

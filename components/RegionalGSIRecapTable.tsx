@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -72,25 +73,32 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
   const [searchTerm, setSearchTerm] = useState('');
-  const [activeAreaFilter, setActiveAreaFilter] = useState(selectedArea || 'ALL');
+  const [activeAreaFilter, setActiveAreaFilter] = useState(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
   const [viewMode, setViewMode] = useState<'SUBJECT_TABLE' | 'MATRIX' | 'FULL' | 'RATINGS' | 'SUMMARY' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_LAST_WEEK' | 'COMPARE_LAST_MONTH'>('SUBJECT_TABLE');
-  const [subjectTableScope, setSubjectTableScope] = useState<'ALL' | 'JAKARTA' | 'TANGGERANG' | 'BEKASI & CIBUBUR' | 'COMPARE_AREAS' | 'OUTLET'>(selectedOutlet ? 'OUTLET' : 'ALL');
-  const [selectedSubjectOutlet, setSelectedSubjectOutlet] = useState<string>(selectedOutlet || getActiveOutletNames()[0] || 'SH CIPETE');
+  const [subjectTableScope, setSubjectTableScope] = useState<'ALL' | 'JAKARTA' | 'TANGGERANG' | 'BEKASI & CIBUBUR' | 'COMPARE_AREAS' | 'OUTLET'>((lockedOutlet || selectedOutlet) ? 'OUTLET' : 'ALL');
+  const [selectedSubjectOutlet, setSelectedSubjectOutlet] = useState<string>(lockedOutlet || selectedOutlet || getActiveOutletNames()[0] || 'SH CIPETE');
 
   React.useEffect(() => {
-    if (selectedArea) setActiveAreaFilter(selectedArea);
-  }, [selectedArea]);
+    if (!lockedOutlet && selectedArea) setActiveAreaFilter(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    if (selectedOutlet) {
+    if (lockedOutlet) {
+      setSelectedSubjectOutlet(lockedOutlet);
+      setSubjectTableScope('OUTLET');
+      setActiveAreaFilter('ALL');
+      setSearchTerm('');
+    } else if (selectedOutlet) {
       setSelectedSubjectOutlet(selectedOutlet);
       setSubjectTableScope('OUTLET');
     }
-  }, [selectedOutlet]);
+  }, [selectedOutlet, lockedOutlet]);
 
   const safeYear = (!selectedYear || isNaN(Number(selectedYear))) ? new Date().getFullYear() : Number(selectedYear);
   const safeMonth = (selectedMonth === undefined || selectedMonth === null || isNaN(Number(selectedMonth))) ? new Date().getMonth() : Math.max(0, Math.min(11, Number(selectedMonth)));
@@ -112,7 +120,9 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
 
   // Compute GSI recap per outlet
   const outletRecaps = useMemo<OutletGsiRecap[]>(() => {
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
+    const activeNames = lockedOutlet
+      ? [lockedOutlet]
+      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
     return activeNames.map(outletName => {
       const outletMonths = findOutletData(allOutletsData, outletName) || {};
       const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
@@ -257,10 +267,13 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
         daysRecorded: datesFound.size
       };
     });
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey]);
+  }, [allOutletsData, selectedMonth, selectedYear, monthKey, lockedOutlet]);
 
   // Filter items
   const filteredRecaps = useMemo(() => {
+    if (lockedOutlet) {
+      return outletRecaps.filter(item => item.outlet === lockedOutlet);
+    }
     return outletRecaps.filter(item => {
       if (activeAreaFilter !== 'ALL' && item.area !== activeAreaFilter) return false;
       if (selectedOutlet && selectedOutlet !== 'ALL' && item.outlet !== selectedOutlet) return false;
@@ -270,7 +283,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
       }
       return true;
     });
-  }, [outletRecaps, activeAreaFilter, selectedOutlet, searchTerm]);
+  }, [outletRecaps, activeAreaFilter, selectedOutlet, searchTerm, lockedOutlet]);
 
   // Group by Area
   const groupedByArea = useMemo(() => {
@@ -280,11 +293,11 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
       'BEKASI & CIBUBUR': []
     };
     filteredRecaps.forEach(item => {
-      if (groups[item.area]) {
-        groups[item.area].push(item);
-      } else {
-        groups['JAKARTA'].push(item);
+      const areaKey = item.area || 'JAKARTA';
+      if (!groups[areaKey]) {
+        groups[areaKey] = [];
       }
+      groups[areaKey].push(item);
     });
     return groups;
   }, [filteredRecaps]);
@@ -468,7 +481,9 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
   // "METODE REKAP GSI ADALAH DARI KE 5 SUBJECT YANG DI ISI = TOTAL RESPON NYA = 1 DI BAGI PERSENTASE RATA+ SETIAP POINT SUBJECT"
   const dailyMatrix = useMemo(() => {
     const matrix: Record<string, Record<number, { responses: number; percentage: number; hasData: boolean }>> = {};
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
+    const activeNames = lockedOutlet
+      ? [lockedOutlet]
+      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
 
     activeNames.forEach(outletName => {
       const outletMonths = findOutletData(allOutletsData, outletName) || {};
@@ -551,7 +566,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
     });
 
     return matrix;
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth]);
+  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth, lockedOutlet]);
 
   // Regional daily totals
   const regionalDailyTotals = useMemo(() => {
@@ -648,7 +663,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
 
       // Data Rows grouped by area
       let rowNum = 1;
-      (['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).forEach(areaKey => {
+      Object.keys(groupedByArea).forEach(areaKey => {
         const areaRows = groupedByArea[areaKey] || [];
         if (areaRows.length === 0) return;
 
@@ -779,7 +794,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
       });
 
       let rIdx = 1;
-      (['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).forEach(areaKey => {
+      Object.keys(groupedByArea).forEach(areaKey => {
         const areaRows = groupedByArea[areaKey] || [];
         if (areaRows.length === 0) return;
         const sub = computeAggregate(areaRows);
@@ -893,10 +908,12 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
           </div>
           <h2 className="text-2xl font-black text-white uppercase italic tracking-tighter mt-1 flex items-center gap-3">
             <i className="fas fa-poll text-blue-400"></i>
-            Tabel Rekapan GSI Regional
+            {isOutletLocked ? `Tabel Rekapan GSI — ${lockedOutlet}` : 'Tabel Rekapan GSI Regional'}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Konsolidasi total respon & rata-rata persentase per kategori subject sesuai input Admin Panel masing-masing outlet.
+            {isOutletLocked
+              ? `Konsolidasi total respon & rata-rata persentase per kategori subject untuk outlet ${lockedOutlet}.`
+              : 'Konsolidasi total respon & rata-rata persentase per kategori subject sesuai input Admin Panel masing-masing outlet.'}
           </p>
         </div>
 
@@ -985,29 +1002,33 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
             </button>
           </div>
 
-          {/* Area Filter */}
-          <select
-            value={activeAreaFilter}
-            onChange={(e) => setActiveAreaFilter(e.target.value)}
-            className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
-          >
-            <option value="ALL">Semua Area</option>
-            <option value="JAKARTA">JAKARTA</option>
-            <option value="TANGGERANG">TANGGERANG</option>
-            <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
-          </select>
+          {!isOutletLocked && (
+            <>
+              {/* Area Filter */}
+              <select
+                value={activeAreaFilter}
+                onChange={(e) => setActiveAreaFilter(e.target.value)}
+                className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
+              >
+                <option value="ALL">Semua Area</option>
+                <option value="JAKARTA">JAKARTA</option>
+                <option value="TANGGERANG">TANGGERANG</option>
+                <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
+              </select>
 
-          {/* Search */}
-          <div className="relative">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              placeholder="Cari outlet..."
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
-            />
-          </div>
+              {/* Search */}
+              <div className="relative">
+                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  placeholder="Cari outlet..."
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                  className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
+                />
+              </div>
+            </>
+          )}
 
           {/* Export Excel */}
           <button
@@ -1021,20 +1042,21 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
 
       {(viewMode === 'WEEKLY' || viewMode === 'MONTHLY' || viewMode === 'YTD' || viewMode === 'COMPARE_LAST_WEEK' || viewMode === 'COMPARE_LAST_MONTH') && (
         <RegionalMatrixReportTable
-          title="Laporan Rekapitulasi GSI Regional"
+          title={isOutletLocked ? `Laporan Rekapitulasi GSI — ${lockedOutlet}` : 'Laporan Rekapitulasi GSI Regional'}
           description="Laporan konsolidasi Guest Satisfaction Index (GSI): Matriks Tanggal Harian (1-31), Weekly (W1-W5), Bulanan (Jan-Des), YTD Kumulatif, Compare Last Week & Compare Last Month"
           moduleName="GSI (Respon)"
           valueUnit="QTY"
           valueType="NUMBER"
           themeColor="emerald"
-          badgeLabel="GSI REGIONAL"
+          badgeLabel={isOutletLocked ? `GSI • ${lockedOutlet}` : 'GSI REGIONAL'}
           icon="fa-smile"
           allOutletsData={allOutletsData || {}}
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedArea={activeAreaFilter}
-          selectedOutlet={selectedOutlet}
-          onSelectOutlet={onSelectOutlet}
+          selectedArea={isOutletLocked ? 'ALL' : activeAreaFilter}
+          selectedOutlet={lockedOutlet || selectedOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={isOutletLocked ? undefined : onSelectOutlet}
           showToast={showToast}
           initialViewMode={viewMode === 'WEEKLY' ? 'WEEKLY' : viewMode === 'MONTHLY' ? 'MONTHLY' : viewMode === 'YTD' ? 'YTD' : viewMode === 'COMPARE_LAST_MONTH' ? 'COMPARE_MONTH' : 'COMPARE_WEEK'}
           extractDailyValue={(outletMonths, dateStr) => {
@@ -1074,7 +1096,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
         {/* Total Overall Respon */}
         <div className="glass-card p-4 rounded-2xl bg-emerald-950/30 border border-emerald-500/40">
           <div className="text-[10px] font-black text-emerald-400 uppercase tracking-wider flex items-center justify-between">
-            <span>Total Respon Regional</span>
+            <span>{isOutletLocked ? `Total Respon ${lockedOutlet}` : 'Total Respon Regional'}</span>
             <span className="text-[8px] bg-emerald-500/20 text-emerald-300 px-1.5 py-0.5 rounded font-mono font-bold">RATA-RATA SUBJECT</span>
           </div>
           <div className="text-2xl font-black text-white font-mono mt-1 text-emerald-300">
@@ -1121,7 +1143,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
           <div>
             <h3 className="text-xs font-black text-amber-400 uppercase tracking-wider flex items-center gap-2">
               <i className="fas fa-chart-column text-amber-400"></i>
-              Rekapan Total Nilai GSI Regional ({monthName} {selectedYear})
+              {isOutletLocked ? `Rekapan Total Nilai GSI — ${lockedOutlet} (${monthName} ${selectedYear})` : `Rekapan Total Nilai GSI Regional (${monthName} ${selectedYear})`}
             </h3>
             <p className="text-[11px] text-slate-400">
               Total akumulasi respon kuisioner berdasarkan 5 skala penilaian: Excellent, Good, Average, Poor, dan Abstain
@@ -1277,7 +1299,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
               </div>
               <h3 className="text-sm sm:text-base font-black text-white uppercase italic tracking-tight mt-1 flex items-center gap-2.5">
                 <i className="fas fa-table-list text-emerald-400"></i>
-                Tabel Rekapan Seluruh GSI Regional ({monthName} {selectedYear})
+                {isOutletLocked ? `Tabel Rekapan GSI ${lockedOutlet} (${monthName} ${selectedYear})` : `Tabel Rekapan Seluruh GSI Regional (${monthName} ${selectedYear})`}
               </h3>
               <p className="text-xs text-slate-400 mt-0.5">
                 Daftar 6 Subjek GSI mengurut ke bawah, Skala Nilai (Excellent, Good, Average, Poor, Abstain) mengurut ke kanan. Total respon dihitung dari rata-rata respon setiap subjek.
@@ -1285,72 +1307,74 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
             </div>
 
             {/* Scope Filter Buttons */}
-            <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-2xl border border-white/10">
-              <button
-                onClick={() => setSubjectTableScope('ALL')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'ALL'
-                    ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-globe mr-1"></i>Seluruh Regional
-              </button>
-              <button
-                onClick={() => setSubjectTableScope('JAKARTA')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'JAKARTA'
-                    ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-map-pin mr-1"></i>Jakarta
-              </button>
-              <button
-                onClick={() => setSubjectTableScope('TANGGERANG')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'TANGGERANG'
-                    ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-map-pin mr-1"></i>Tanggerang
-              </button>
-              <button
-                onClick={() => setSubjectTableScope('BEKASI & CIBUBUR')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'BEKASI & CIBUBUR'
-                    ? 'bg-amber-600 text-white shadow-lg shadow-amber-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-map-pin mr-1"></i>Bekasi &amp; Cibubur
-              </button>
-              <button
-                onClick={() => setSubjectTableScope('COMPARE_AREAS')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'COMPARE_AREAS'
-                    ? 'bg-purple-600 text-white shadow-lg shadow-purple-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-code-compare mr-1"></i>Bandingkan Area
-              </button>
-              <button
-                onClick={() => setSubjectTableScope('OUTLET')}
-                className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  subjectTableScope === 'OUTLET'
-                    ? 'bg-rose-600 text-white shadow-lg shadow-rose-500/20'
-                    : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-store mr-1"></i>Per Outlet
-              </button>
-            </div>
+            {!isOutletLocked && (
+              <div className="flex flex-wrap items-center gap-1.5 bg-slate-950 p-1.5 rounded-2xl border border-white/10">
+                <button
+                  onClick={() => setSubjectTableScope('ALL')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'ALL'
+                      ? 'bg-emerald-600 text-white shadow-lg shadow-emerald-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-globe mr-1"></i>Seluruh Regional
+                </button>
+                <button
+                  onClick={() => setSubjectTableScope('JAKARTA')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'JAKARTA'
+                      ? 'bg-blue-600 text-white shadow-lg shadow-blue-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-map-pin mr-1"></i>Jakarta
+                </button>
+                <button
+                  onClick={() => setSubjectTableScope('TANGGERANG')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'TANGGERANG'
+                      ? 'bg-indigo-600 text-white shadow-lg shadow-indigo-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-map-pin mr-1"></i>Tanggerang
+                </button>
+                <button
+                  onClick={() => setSubjectTableScope('BEKASI & CIBUBUR')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'BEKASI & CIBUBUR'
+                      ? 'bg-amber-600 text-white shadow-lg shadow-amber-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-map-pin mr-1"></i>Bekasi &amp; Cibubur
+                </button>
+                <button
+                  onClick={() => setSubjectTableScope('COMPARE_AREAS')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'COMPARE_AREAS'
+                      ? 'bg-purple-600 text-white shadow-lg shadow-purple-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-code-compare mr-1"></i>Bandingkan Area
+                </button>
+                <button
+                  onClick={() => setSubjectTableScope('OUTLET')}
+                  className={`px-3 py-1.5 rounded-xl text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    subjectTableScope === 'OUTLET'
+                      ? 'bg-rose-600 text-white shadow-lg shadow-rose-500/20'
+                      : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-store mr-1"></i>Per Outlet
+                </button>
+              </div>
+            )}
           </div>
 
           {/* Outlet Selector when in OUTLET mode */}
-          {subjectTableScope === 'OUTLET' && (
+          {!isOutletLocked && subjectTableScope === 'OUTLET' && (
             <div className="flex items-center gap-3 bg-slate-950/80 p-3 rounded-2xl border border-white/10">
               <span className="text-xs font-bold text-slate-300">Pilih Outlet:</span>
               <select
@@ -1845,7 +1869,7 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
             </thead>
 
             <tbody className="divide-y divide-white/5 text-[11px]">
-              {(['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(areaKey => {
+              {Object.keys(groupedByArea).map(areaKey => {
                 const areaRows = groupedByArea[areaKey] || [];
                 if (areaRows.length === 0) return null;
                 const sub = computeAggregate(areaRows);
@@ -1872,8 +1896,8 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
                       return (
                         <tr
                           key={it.outlet}
-                          onClick={() => onSelectOutlet && onSelectOutlet(it.outlet)}
-                          className="hover:bg-blue-600/10 cursor-pointer transition-colors group"
+                          onClick={() => !isOutletLocked && onSelectOutlet && onSelectOutlet(it.outlet)}
+                          className={`transition-colors group ${isOutletLocked ? '' : 'hover:bg-blue-600/10 cursor-pointer'}`}
                         >
                           <td className="p-2.5 text-center font-mono text-slate-400 border-r border-white/5 sticky left-0 z-20 bg-slate-900 group-hover:bg-slate-800">
                             {idx + 1}
@@ -2119,10 +2143,10 @@ export const RegionalGSIRecapTable: React.FC<Props> = ({
             <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-blue-500">
               <tr>
                 <td colSpan={2} className="p-3 pl-4 sticky left-0 z-40 bg-slate-950 border-r border-white/10 uppercase text-blue-400">
-                  TOTAL REGIONAL ({grandTotal.outletCount} OUTLET)
+                  {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${grandTotal.outletCount} OUTLET)`}
                 </td>
                 <td className="p-3 text-center border-r border-white/5 text-[10px] text-slate-400">
-                  {activeAreaFilter}
+                  {isOutletLocked ? getAreaForOutlet(lockedOutlet || '') : activeAreaFilter}
                 </td>
                 <td className="p-3 text-center border-r border-white/5 font-mono text-slate-400 text-[10px]">
                   -

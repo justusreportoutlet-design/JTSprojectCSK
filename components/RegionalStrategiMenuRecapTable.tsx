@@ -14,6 +14,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -24,9 +25,11 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
   const [catalog, setCatalog] = useState<StrategyMenuItem[]>(() => getStoredStrategyCatalog());
   const [searchOutlet, setSearchOutlet] = useState('');
   const [filterShift, setFilterShift] = useState<'ALL' | 'LUNCH' | 'DINNER'>('ALL');
@@ -63,6 +66,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
 
   // Filter outlets by area and search
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     let list = getActiveOutletNames();
     if (selectedArea && selectedArea !== 'ALL') {
       list = list.filter(o => getAreaForOutlet(o) === selectedArea);
@@ -74,7 +78,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
       list = list.filter(o => o.toLowerCase().includes(searchOutlet.toLowerCase()));
     }
     return list;
-  }, [selectedArea, selectedOutlet, searchOutlet]);
+  }, [selectedArea, selectedOutlet, searchOutlet, lockedOutlet]);
 
   // Aggregate strategy performance per outlet
   const outletSummaries = useMemo(() => {
@@ -301,8 +305,8 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
       const workbook = new ExcelJS.Workbook();
       const sheet = workbook.addWorksheet(`Rekap_Strategi_${monthStr}`);
 
-      sheet.addRow([`REKAPITULASI REGIONAL MENU STRATEGI - ${monthName.toUpperCase()} ${selectedYear}`]);
-      sheet.addRow([`Area: ${selectedArea} | Total Outlet: ${targetOutlets.length}`]);
+      sheet.addRow([isOutletLocked ? `REKAPITULASI MENU STRATEGI ${lockedOutlet} - ${monthName.toUpperCase()} ${selectedYear}` : `REKAPITULASI REGIONAL MENU STRATEGI - ${monthName.toUpperCase()} ${selectedYear}`]);
+      sheet.addRow([isOutletLocked ? `Outlet: ${lockedOutlet}` : `Area: ${selectedArea} | Total Outlet: ${targetOutlets.length}`]);
       sheet.addRow([]);
 
       sheet.addRow([
@@ -325,7 +329,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
 
       sheet.addRow([]);
       sheet.addRow([
-        'TOTAL REGIONAL', '', '',
+        isOutletLocked ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL', '', '',
         grandTotals.totalTgtPen, grandTotals.totalActPen, grandPctPen.toFixed(1) + '%',
         grandTotals.totalTgtPer, grandTotals.totalActPer, grandPctPer.toFixed(1) + '%',
         grandTotals.grandTgt, grandTotals.grandAct, grandTotals.grandAct - grandTotals.grandTgt, grandPctAll.toFixed(1) + '%',
@@ -366,9 +370,9 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
     try {
       const doc = new jsPDF('landscape');
       doc.setFontSize(14);
-      doc.text(`REKAPITULASI REGIONAL MENU STRATEGI - ${monthName.toUpperCase()} ${selectedYear}`, 14, 15);
+      doc.text(isOutletLocked ? `REKAPITULASI MENU STRATEGI ${lockedOutlet} - ${monthName.toUpperCase()} ${selectedYear}` : `REKAPITULASI REGIONAL MENU STRATEGI - ${monthName.toUpperCase()} ${selectedYear}`, 14, 15);
       doc.setFontSize(9);
-      doc.text(`Area: ${selectedArea} | Filter: ${selectedOutlet || 'Semua Outlet'}`, 14, 22);
+      doc.text(isOutletLocked ? `Outlet: ${lockedOutlet}` : `Area: ${selectedArea} | Filter: ${selectedOutlet || 'Semua Outlet'}`, 14, 22);
 
       const tableData = outletSummaries.map(o => [
         o.outletName,
@@ -412,28 +416,32 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
         <div>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-full text-[9px] font-black uppercase tracking-wider bg-purple-500/20 text-purple-300 border border-purple-500/30">
-              REGIONAL STRATEGY MONITORING
+              {isOutletLocked ? `STRATEGY MONITORING • ${lockedOutlet}` : 'REGIONAL STRATEGY MONITORING'}
             </span>
             <h3 className="text-lg font-black text-white uppercase tracking-tight">
               Rekapan Menu Penyeimbang & Percepatan
             </h3>
           </div>
           <p className="text-xs text-slate-400 mt-0.5">
-            Konsolidasi pencapaian target revenue menu strategi seluruh outlet ({monthName} {selectedYear})
+            {isOutletLocked
+              ? `Pencapaian target revenue menu strategi outlet ${lockedOutlet} (${monthName} ${selectedYear})`
+              : `Konsolidasi pencapaian target revenue menu strategi seluruh outlet (${monthName} {selectedYear})`}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 w-full md:w-auto justify-end">
-          <div className="relative min-w-[180px]">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              value={searchOutlet}
-              onChange={(e) => setSearchOutlet(e.target.value)}
-              placeholder="Cari outlet..."
-              className="w-full bg-slate-900 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-white font-bold text-xs outline-none focus:border-purple-400"
-            />
-          </div>
+          {!isOutletLocked && (
+            <div className="relative min-w-[180px]">
+              <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+              <input
+                type="text"
+                value={searchOutlet}
+                onChange={(e) => setSearchOutlet(e.target.value)}
+                placeholder="Cari outlet..."
+                className="w-full bg-slate-900 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-white font-bold text-xs outline-none focus:border-purple-400"
+              />
+            </div>
+          )}
 
           <button
             onClick={handleExportExcel}
@@ -539,7 +547,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
         <div className="flex justify-between items-center px-1">
           <h4 className="text-xs font-black uppercase text-white tracking-wider flex items-center gap-2">
             <i className="fas fa-store text-purple-400"></i>
-            Performa Menu Strategi Antar Outlet (Penyeimbang & Percepatan)
+            {isOutletLocked ? `Performa Menu Strategi ${lockedOutlet} (Penyeimbang & Percepatan)` : 'Performa Menu Strategi Antar Outlet (Penyeimbang & Percepatan)'}
           </h4>
           <span className="text-[10px] text-slate-500 font-bold">{targetOutlets.length} Outlet Ditampilkan</span>
         </div>
@@ -576,8 +584,8 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
                 outletSummaries.map((o, idx) => (
                   <tr
                     key={o.outletName}
-                    onClick={() => onSelectOutlet?.(o.outletName)}
-                    className="hover:bg-white/[0.03] transition-colors cursor-pointer"
+                    onClick={() => !isOutletLocked && onSelectOutlet?.(o.outletName)}
+                    className={`transition-colors ${isOutletLocked ? '' : 'hover:bg-white/[0.03] cursor-pointer'}`}
                   >
                     <td className="p-3 text-center text-slate-500 font-bold">{idx + 1}</td>
                     <td className="p-3 font-black text-white hover:text-purple-300">
@@ -629,7 +637,7 @@ export const RegionalStrategiMenuRecapTable: React.FC<Props> = ({
 
               {/* TOTAL ROW */}
               <tr className="bg-slate-950 font-black text-xs text-white border-t-2 border-purple-500/40">
-                <td colSpan={3} className="p-3.5 px-4 uppercase text-purple-300">TOTAL REGIONAL</td>
+                <td colSpan={3} className="p-3.5 px-4 uppercase text-purple-300">{isOutletLocked ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL'}</td>
                 <td className="p-3.5 text-right font-mono text-slate-300">Rp {grandTotals.totalTgtPen.toLocaleString('id-ID')}</td>
                 <td className="p-3.5 text-right font-mono text-purple-300">Rp {grandTotals.totalActPen.toLocaleString('id-ID')}</td>
                 <td className="p-3.5 text-center text-purple-300">{grandPctPen.toFixed(1)}%</td>

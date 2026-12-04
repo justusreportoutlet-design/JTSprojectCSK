@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -32,21 +33,22 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = 'ALL',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [activeArea, setActiveArea] = useState<string>(selectedArea || 'ALL');
-  const [activeOutlet, setActiveOutlet] = useState<string>(selectedOutlet || 'ALL');
+  const [activeArea, setActiveArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  const [activeOutlet, setActiveOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [viewPeriod, setViewPeriod] = useState<'HARIAN' | 'WEEKLY' | 'MONTHLY' | 'YTD'>('HARIAN');
 
   React.useEffect(() => {
-    setActiveArea(selectedArea || 'ALL');
-  }, [selectedArea]);
+    setActiveArea(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    setActiveOutlet(selectedOutlet || 'ALL');
-  }, [selectedOutlet]);
+    setActiveOutlet(lockedOutlet || selectedOutlet || 'ALL');
+  }, [selectedOutlet, lockedOutlet]);
 
   const daysInMonth = useMemo(() => {
     return new Date(selectedYear, selectedMonth + 1, 0).getDate();
@@ -67,6 +69,7 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
 
   // Filtered Outlets list
   const filteredOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     let list = activeOutletsList;
     if (activeArea !== 'ALL') {
       list = list.filter(o => getAreaForOutlet(o) === activeArea);
@@ -79,14 +82,15 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
       list = list.filter(o => o.toLowerCase().includes(q));
     }
     return list;
-  }, [activeArea, activeOutlet, searchTerm, activeOutletsList]);
+  }, [lockedOutlet, activeArea, activeOutlet, searchTerm, activeOutletsList]);
 
   // Target outlets for current query
   const queryOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     if (activeOutlet !== 'ALL') return [activeOutlet];
     if (activeArea !== 'ALL') return activeOutletsList.filter(o => getAreaForOutlet(o) === activeArea);
     return activeOutletsList;
-  }, [activeArea, activeOutlet, activeOutletsList]);
+  }, [lockedOutlet, activeArea, activeOutlet, activeOutletsList]);
 
   // Helper to extract Daily Data for specific date
   const getDailyRevenue = (outlets: string[], y: number, m: number, d: number) => {
@@ -506,7 +510,7 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
   const handleCopyWhatsApp = () => {
     let msg = `*REKAPAN % KONTRIBUSI REVENUE LUNCH & DINNER VS TARGET TODAY*\n`;
     msg += `*Periode:* ${viewPeriod} (${monthName} ${selectedYear})\n`;
-    msg += `*Area:* ${activeArea} | *Outlet:* ${activeOutlet}\n`;
+    msg += lockedOutlet ? `*Outlet:* ${lockedOutlet}\n` : `*Area:* ${activeArea} | *Outlet:* ${activeOutlet}\n`;
     msg += `------------------------------------\n\n`;
 
     msg += `*RINGKASAN ${activeSummary.label}:*\n`;
@@ -576,46 +580,52 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
 
         {/* FILTERS & VIEW PERIOD SELECTOR */}
         <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Filter Area */}
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Area:</span>
-              <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1">
-                {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
-                  <button
-                    key={area}
-                    type="button"
-                    onClick={() => setActiveArea(area)}
-                    className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition-all ${
-                      activeArea === area
-                        ? 'bg-emerald-500 text-slate-950 shadow-md'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {area === 'ALL' ? 'Semua Area' : area}
-                  </button>
-                ))}
+          {!lockedOutlet ? (
+            <div className="flex flex-wrap items-center gap-3">
+              {/* Filter Area */}
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Area:</span>
+                <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1">
+                  {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+                    <button
+                      key={area}
+                      type="button"
+                      onClick={() => setActiveArea(area)}
+                      className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition-all ${
+                        activeArea === area
+                          ? 'bg-emerald-500 text-slate-950 shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {area === 'ALL' ? 'Semua Area' : area}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Filter Outlet */}
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Outlet:</span>
+                <select
+                  value={activeOutlet}
+                  onChange={(e) => {
+                    setActiveOutlet(e.target.value);
+                    onSelectOutlet?.(e.target.value);
+                  }}
+                  className="bg-slate-950 border border-white/10 text-white text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-emerald-500 cursor-pointer"
+                >
+                  <option value="ALL">Semua Outlet ({filteredOutlets.length})</option>
+                  {filteredOutlets.map(o => (
+                    <option key={o} value={o}>{o}</option>
+                  ))}
+                </select>
               </div>
             </div>
-
-            {/* Filter Outlet */}
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Outlet:</span>
-              <select
-                value={activeOutlet}
-                onChange={(e) => {
-                  setActiveOutlet(e.target.value);
-                  onSelectOutlet?.(e.target.value);
-                }}
-                className="bg-slate-950 border border-white/10 text-white text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-emerald-500 cursor-pointer"
-              >
-                <option value="ALL">Semua Outlet ({filteredOutlets.length})</option>
-                {filteredOutlets.map(o => (
-                  <option key={o} value={o}>{o}</option>
-                ))}
-              </select>
+          ) : (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-black uppercase self-start">
+              <i className="fas fa-store"></i> Outlet: {lockedOutlet}
             </div>
-          </div>
+          )}
 
           {/* 4 View Periods: HARIAN, WEEKLY, MONTHLY, YTD */}
           <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1 self-start md:self-auto">
@@ -682,7 +692,7 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
               Rp {formatIDR(activeSummary.totalTarget)}
             </div>
             <div className="text-[10px] text-slate-400">
-              Tolok ukur target 100% regional
+              {lockedOutlet ? `Tolok ukur target 100% ${lockedOutlet}` : 'Tolok ukur target 100% regional'}
             </div>
           </div>
 
@@ -767,7 +777,7 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
           <div>
             <h4 className="text-sm font-black text-white uppercase tracking-wider flex items-center gap-2">
               <i className="fas fa-table text-emerald-400"></i>
-              Tabel Rekapan % Kontribusi ({viewPeriod}) - {activeArea === 'ALL' ? 'Seluruh Regional' : activeArea}
+              Tabel Rekapan % Kontribusi ({viewPeriod}) - {lockedOutlet ? lockedOutlet : (activeArea === 'ALL' ? 'Seluruh Regional' : activeArea)}
             </h4>
             <p className="text-[11px] text-slate-400 mt-0.5">
               Kolom Kontribusi Lunch (% terhadap Target) dan Kontribusi Dinner (% terhadap Target) dihitung langsung terhadap Target Today / Periode.
@@ -1154,7 +1164,7 @@ export const RegionalRevenueContributionTable: React.FC<Props> = ({
                       {activeSummary.label}
                     </span>
                     <span className="text-[9px] text-slate-400 font-mono font-normal">
-                      {activeArea === 'ALL' ? 'Seluruh Regional' : activeArea}
+                      {lockedOutlet ? lockedOutlet : (activeArea === 'ALL' ? 'Seluruh Regional' : activeArea)}
                     </span>
                   </div>
                 </td>

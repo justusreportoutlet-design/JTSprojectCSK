@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -59,11 +60,13 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = 'ALL',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [activeArea, setActiveArea] = useState<string>(selectedArea || 'ALL');
-  const [activeOutlet, setActiveOutlet] = useState<string>(selectedOutlet || 'ALL');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const [activeArea, setActiveArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  const [activeOutlet, setActiveOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
 
   const currentYear = new Date().getFullYear();
@@ -87,12 +90,12 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
   }, [selectedMonth, selectedYear, daysInMonth]);
 
   React.useEffect(() => {
-    setActiveArea(selectedArea || 'ALL');
-  }, [selectedArea]);
+    if (!lockedOutlet) setActiveArea(selectedArea || 'ALL');
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    setActiveOutlet(selectedOutlet || 'ALL');
-  }, [selectedOutlet]);
+    setActiveOutlet(lockedOutlet || selectedOutlet || 'ALL');
+  }, [selectedOutlet, lockedOutlet]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
@@ -110,6 +113,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
   // List of all active outlets
   const activeOutletsList = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     const fromConfig = getActiveOutletNames();
     const fromData = Object.keys(allOutletsData || {});
     const combined = Array.from(new Set([...fromConfig, ...fromData]));
@@ -117,7 +121,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
       const d = allOutletsData?.[name];
       return !d || !d.isDeleted;
     });
-  }, [allOutletsData]);
+  }, [allOutletsData, lockedOutlet]);
 
   // Compute 12 metrics per outlet
   const outletsDataList: OutletCogsRowData[] = useMemo(() => {
@@ -370,6 +374,9 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
   // Filtered rows based on Area, Outlet & Search
   const filteredRows = useMemo(() => {
+    if (lockedOutlet) {
+      return outletsDataList.filter(row => row.outlet === lockedOutlet);
+    }
     return outletsDataList.filter(row => {
       if (activeArea !== 'ALL' && row.area.toUpperCase() !== activeArea.toUpperCase()) return false;
       if (activeOutlet !== 'ALL' && row.outlet !== activeOutlet) return false;
@@ -379,10 +386,13 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
       }
       return true;
     });
-  }, [outletsDataList, activeArea, activeOutlet, searchTerm]);
+  }, [outletsDataList, activeArea, activeOutlet, searchTerm, lockedOutlet]);
 
   // Group by Area
   const areaGroups = useMemo(() => {
+    if (lockedOutlet) {
+      return [[getAreaForOutlet(lockedOutlet) || 'JAKARTA', filteredRows]] as [string, OutletCogsRowData[]][];
+    }
     const areas: Record<string, OutletCogsRowData[]> = {
       'JAKARTA': [],
       'TANGGERANG': [],
@@ -401,7 +411,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
     });
 
     return Object.entries(areas).filter(([_, rows]) => rows.length > 0);
-  }, [filteredRows]);
+  }, [filteredRows, lockedOutlet]);
 
   // Compute Subtotal / Grand Total helper
   const computeTotals = (rows: OutletCogsRowData[]) => {
@@ -464,7 +474,9 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
       // Title
       worksheet.mergeCells('A1:N1');
-      worksheet.getCell('A1').value = `LAPORAN REGIONAL COGS & FORECAST REVENUE CONTROL (${activeCutoffLabel.toUpperCase()}) - ${monthName.toUpperCase()} ${selectedYear}`;
+      worksheet.getCell('A1').value = isOutletLocked
+        ? `LAPORAN COGS & FORECAST REVENUE CONTROL ${lockedOutlet} (${activeCutoffLabel.toUpperCase()}) - ${monthName.toUpperCase()} ${selectedYear}`
+        : `LAPORAN REGIONAL COGS & FORECAST REVENUE CONTROL (${activeCutoffLabel.toUpperCase()}) - ${monthName.toUpperCase()} ${selectedYear}`;
       worksheet.getCell('A1').font = { size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
       worksheet.getCell('A1').fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
       worksheet.getCell('A1').alignment = { vertical: 'middle', horizontal: 'center' };
@@ -582,7 +594,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
       // Grand Total
       const grandRow = worksheet.addRow([
-        'GRAND TOTAL REGIONAL',
+        isOutletLocked ? `TOTAL ${lockedOutlet}` : 'GRAND TOTAL REGIONAL',
         grandTotals.mtdBudgetRevenue,
         grandTotals.actualRevenue,
         grandTotals.forecastSisaHari,
@@ -640,7 +652,9 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
 
   // Copy WhatsApp Summary
   const handleCopyWA = () => {
-    let msg = `*📊 REGIONAL COGS & FORECAST REVENUE CONTROL*\n`;
+    let msg = isOutletLocked
+      ? `*📊 COGS & FORECAST REVENUE CONTROL — ${lockedOutlet}*\n`
+      : `*📊 REGIONAL COGS & FORECAST REVENUE CONTROL*\n`;
     msg += `*Periode:* ${monthName} ${selectedYear} (${activeCutoffLabel})\n\n`;
 
     areaGroups.forEach(([areaName, rows]) => {
@@ -672,7 +686,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
       msg += `------------------------------------\n\n`;
     });
 
-    msg += `🏆 *GRAND TOTAL REGIONAL (${activeCutoffLabel}):*\n`;
+    msg += `🏆 *${isOutletLocked ? `TOTAL ${lockedOutlet}` : 'GRAND TOTAL REGIONAL'} (${activeCutoffLabel}):*\n`;
     msg += `• MTD Budget Rev: Rp ${formatIDR(grandTotals.mtdBudgetRevenue)}\n`;
     msg += `• Actual Rev: Rp ${formatIDR(grandTotals.actualRevenue)}\n`;
     msg += `• Forecast Sisa Hari: Rp ${formatIDR(grandTotals.forecastSisaHari)}\n`;
@@ -696,44 +710,51 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
     <div className="space-y-6">
       {/* Top Bar: Action Buttons & Filter Controls */}
       <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 p-4 rounded-2xl border border-white/10 shadow-xl backdrop-blur-md">
-        <div className="flex flex-wrap items-center gap-3">
-          {/* Area Filter Buttons */}
-          <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-xl border border-white/10">
-            {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(a => (
-              <button
-                key={a}
-                onClick={() => setActiveArea(a)}
-                className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  activeArea === a
-                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-900/40'
-                    : 'text-slate-400 hover:text-white hover:bg-slate-800'
-                }`}
-              >
-                {a === 'ALL' ? 'Semua Area' : a}
-              </button>
-            ))}
-          </div>
+        {!isOutletLocked ? (
+          <div className="flex flex-wrap items-center gap-3">
+            {/* Area Filter Buttons */}
+            <div className="flex items-center gap-1.5 bg-slate-950/80 p-1 rounded-xl border border-white/10">
+              {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(a => (
+                <button
+                  key={a}
+                  onClick={() => setActiveArea(a)}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    activeArea === a
+                      ? 'bg-indigo-600 text-white shadow-md shadow-indigo-900/40'
+                      : 'text-slate-400 hover:text-white hover:bg-slate-800'
+                  }`}
+                >
+                  {a === 'ALL' ? 'Semua Area' : a}
+                </button>
+              ))}
+            </div>
 
-          {/* Search Box */}
-          <div className="relative">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              placeholder="Cari outlet..."
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              className="pl-8 pr-3 py-1.5 bg-slate-950/80 border border-white/10 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 min-h-[36px]"
-            />
-            {searchTerm && (
-              <button
-                onClick={() => setSearchTerm('')}
-                className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white text-xs cursor-pointer"
-              >
-                <i className="fas fa-times"></i>
-              </button>
-            )}
+            {/* Search Box */}
+            <div className="relative">
+              <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+              <input
+                type="text"
+                placeholder="Cari outlet..."
+                value={searchTerm}
+                onChange={e => setSearchTerm(e.target.value)}
+                className="pl-8 pr-3 py-1.5 bg-slate-950/80 border border-white/10 rounded-xl text-xs text-white placeholder-slate-500 focus:outline-none focus:border-indigo-500 min-h-[36px]"
+              />
+              {searchTerm && (
+                <button
+                  onClick={() => setSearchTerm('')}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white text-xs cursor-pointer"
+                >
+                  <i className="fas fa-times"></i>
+                </button>
+              )}
+            </div>
           </div>
-        </div>
+        ) : (
+          <div className="flex items-center gap-2 bg-slate-950/80 border border-indigo-500/30 rounded-xl px-3.5 py-2">
+            <i className="fas fa-store text-indigo-400 text-xs"></i>
+            <span className="text-xs font-black text-indigo-300 uppercase">COGS Control • {lockedOutlet}</span>
+          </div>
+        )}
 
         {/* Action Buttons: Export Excel & WhatsApp */}
         <div className="flex items-center gap-2">
@@ -1145,8 +1166,8 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
                     return (
                       <tr
                         key={row.outlet}
-                        onClick={() => onSelectOutlet && onSelectOutlet(row.outlet)}
-                        className="hover:bg-slate-800/60 transition-colors group cursor-pointer"
+                        onClick={() => !isOutletLocked && onSelectOutlet && onSelectOutlet(row.outlet)}
+                        className={`transition-colors group ${isOutletLocked ? '' : 'hover:bg-slate-800/60 cursor-pointer'}`}
                       >
                         {/* 1. NAMA OUTLET */}
                         <td className="p-3 border-r border-white/10 font-bold text-white sticky left-0 bg-slate-950/95 group-hover:bg-slate-850 z-10">
@@ -1315,7 +1336,7 @@ export const RegionalCogsRecapTable: React.FC<Props> = ({
           <tfoot>
             <tr className="bg-slate-950 text-xs font-black text-white border-t-2 border-indigo-500/50 shadow-inner">
               <td className="p-3.5 border-r border-white/10 uppercase tracking-widest sticky left-0 bg-slate-950 z-20 text-white font-black">
-                🏆 GRAND TOTAL REGIONAL
+                {isOutletLocked ? `🏆 TOTAL ${lockedOutlet}` : '🏆 GRAND TOTAL REGIONAL'}
               </td>
               <td className="p-3.5 border-r border-white/10 text-right text-amber-400 font-black">
                 Rp {formatIDR(grandTotals.mtdBudgetRevenue)}

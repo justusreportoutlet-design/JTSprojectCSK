@@ -10,7 +10,8 @@ import {
   saveStoredDivisionNotes,
   DivisionNotes,
   getActiveOutletNames,
-  getActiveRegionalAreas
+  getActiveRegionalAreas,
+  getAreaForOutlet
 } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
@@ -23,6 +24,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -37,13 +39,15 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
   const [activeDivision, setActiveDivision] = useState<OvertimeDivision>('ALL');
   const [viewMode, setViewMode] = useState<OvertimeViewMode>('WEEKLY_TABLE');
-  const [localArea, setLocalArea] = useState<string>(selectedArea || 'ALL');
-  const [localOutlet, setLocalOutlet] = useState<string>(selectedOutlet || '');
+  const [localArea, setLocalArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  const [localOutlet, setLocalOutlet] = useState<string>(lockedOutlet || selectedOutlet || '');
   const [selectedOutletForModal, setSelectedOutletForModal] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState<string>('');
 
@@ -68,12 +72,17 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
 
   // Sync with prop changes if passed
   React.useEffect(() => {
-    if (selectedArea) setLocalArea(selectedArea);
-  }, [selectedArea]);
+    if (!lockedOutlet && selectedArea) setLocalArea(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    if (selectedOutlet !== undefined) setLocalOutlet(selectedOutlet);
-  }, [selectedOutlet]);
+    if (lockedOutlet) {
+      setLocalOutlet(lockedOutlet);
+      setLocalArea('ALL');
+    } else if (selectedOutlet !== undefined) {
+      setLocalOutlet(selectedOutlet);
+    }
+  }, [selectedOutlet, lockedOutlet]);
 
   const prevMonthIdx = selectedMonth === 0 ? 11 : selectedMonth - 1;
   const prevYear = selectedMonth === 0 ? selectedYear - 1 : selectedYear;
@@ -126,6 +135,9 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
 
   // Determine target outlets
   const displayedOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet as Outlet];
+    }
     const activeNames = getActiveOutletNames() as Outlet[];
     const activeAreas = getActiveRegionalAreas();
     let list: Outlet[] = [...activeNames];
@@ -136,14 +148,17 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       list = list.filter(o => o === localOutlet);
     }
     return list;
-  }, [localArea, localOutlet]);
+  }, [localArea, localOutlet, lockedOutlet]);
 
   // Group outlets by area
   const areaGroups = useMemo(() => {
+    if (lockedOutlet) {
+      return [{ areaName: getAreaForOutlet(lockedOutlet), outlets: [lockedOutlet as Outlet] }];
+    }
     const activeAreas = getActiveRegionalAreas();
     const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
     if (localOutlet && localOutlet !== 'ALL') {
-      const parentArea = areas.find(a => (activeAreas[a] || []).includes(localOutlet as Outlet)) || 'OTHER';
+      const parentArea = areas.find(a => (activeAreas[a] || []).includes(localOutlet as Outlet)) || getAreaForOutlet(localOutlet);
       return [{ areaName: parentArea, outlets: [localOutlet as Outlet] }];
     }
     if (localArea !== 'ALL' && activeAreas[localArea]) {
@@ -153,7 +168,7 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       areaName: a,
       outlets: (activeAreas[a] || []).filter(o => displayedOutlets.includes(o))
     })).filter(g => g.outlets.length > 0);
-  }, [localArea, localOutlet, displayedOutlets]);
+  }, [localArea, localOutlet, displayedOutlets, lockedOutlet]);
 
   // Aggregation of Overtime data for all target outlets
   const outletOvertimeData = useMemo(() => {
@@ -373,8 +388,7 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
 
       return {
         outlet,
-        area: REGIONAL_AREAS['JAKARTA'].includes(outlet) ? 'JAKARTA' :
-              REGIONAL_AREAS['TANGGERANG'].includes(outlet) ? 'TANGGERANG' : 'BEKASI & CIBUBUR',
+        area: getAreaForOutlet(outlet),
         totalStaff: totalOutletStaff,
         barStaffCount,
         kitchenStaffCount,
@@ -490,9 +504,9 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       const ws = workbook.addWorksheet('REKAP_WEEKLY_OVERTIME');
 
       // Title
-      ws.addRow(['REKAPITULASI WEEKLY OVERTIME REGIONAL PER DIVISI']);
+      ws.addRow([isOutletLocked ? `REKAPITULASI WEEKLY OVERTIME ${lockedOutlet} PER DIVISI` : 'REKAPITULASI WEEKLY OVERTIME REGIONAL PER DIVISI']);
       ws.addRow([`Periode: Cut-Off 26 ${prevMonthName} ${prevYear} - 25 ${monthName} ${selectedYear}`]);
-      ws.addRow([`Filter Divisi: ${activeDivision} | Filter Area: ${localArea}`]);
+      ws.addRow([`Filter Divisi: ${activeDivision} | ${isOutletLocked ? `Outlet: ${lockedOutlet}` : `Filter Area: ${localArea}`}`]);
       ws.addRow([]);
 
       // Headers
@@ -612,7 +626,7 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
       // Grand Total Row
       const gtRow = ws.addRow([
         '',
-        'GRAND TOTAL REGIONAL',
+        isOutletLocked ? `TOTAL ${lockedOutlet}` : 'GRAND TOTAL REGIONAL',
         '',
         regionalSummary.totalStaff,
         regionalSummary.totalCrewWithOT,
@@ -704,12 +718,14 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
 
   // Copy WhatsApp Summary
   const handleCopyWhatsApp = () => {
-    let text = `*📊 REKAPITULASI WEEKLY OVERTIME REGIONAL*\n`;
+    let text = isOutletLocked
+      ? `*📊 REKAPITULASI WEEKLY OVERTIME — ${lockedOutlet}*\n`
+      : `*📊 REKAPITULASI WEEKLY OVERTIME REGIONAL*\n`;
     text += `*Periode:* 26 ${prevMonthName.slice(0, 3)} - 25 ${monthName.slice(0, 3)} ${selectedYear}\n`;
-    text += `*Divisi:* ${activeDivision} | *Area:* ${localArea}\n`;
+    text += `*Divisi:* ${activeDivision} | ${isOutletLocked ? `*Outlet:* ${lockedOutlet}` : `*Area:* ${localArea}`}\n`;
     text += `------------------------------------\n\n`;
 
-    text += `*📈 EXECUTIVE REGIONAL KPI:*\n`;
+    text += isOutletLocked ? `*📈 RINGKASAN KPI OUTLET:*\n` : `*📈 EXECUTIVE REGIONAL KPI:*\n`;
     text += `• Total Overtime: *${regionalSummary.totalHours.toFixed(1)} Jam*\n`;
     text += `• Total Biaya Overtime: *Rp ${regionalSummary.totalPay.toLocaleString('id-ID')}*\n`;
     text += `• Total Crew Terlibat: *${regionalSummary.totalCrewWithOT} Staff*\n`;
@@ -765,7 +781,7 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
               </span>
               <div>
                 <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight uppercase">
-                  Rekap Weekly Overtime Masing-Masing Divisi
+                  {isOutletLocked ? `Rekap Weekly Overtime — ${lockedOutlet}` : 'Rekap Weekly Overtime Masing-Masing Divisi'}
                 </h2>
                 <p className="text-xs text-slate-400 font-bold mt-0.5">
                   Periode Cut-Off: 26 {prevMonthName} {prevYear} - 25 {monthName} {selectedYear} • Budget: Rata-rata 35 Jam × Total Staff Man Power Seluruh Divisi (Rp 15.000/Jam)
@@ -961,34 +977,41 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
 
         {/* AREA & OUTLET SELECTOR PILLS */}
         <div className="pt-3 border-t border-white/5 flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
-            {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
-              <button
-                key={area}
-                onClick={() => {
-                  setLocalArea(area);
-                  if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
-                    setLocalOutlet('');
-                  }
-                }}
-                className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                  localArea === area
-                    ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
-                    : 'bg-slate-950 text-slate-400 hover:text-white border border-white/5'
-                }`}
-              >
-                {area === 'ALL' ? '🌐 Semua Area' : `📍 ${area}`}
-              </button>
-            ))}
-          </div>
+          {!isOutletLocked ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
+              {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+                <button
+                  key={area}
+                  onClick={() => {
+                    setLocalArea(area);
+                    if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
+                      setLocalOutlet('');
+                    }
+                  }}
+                  className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                    localArea === area
+                      ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/20'
+                      : 'bg-slate-950 text-slate-400 hover:text-white border border-white/5'
+                  }`}
+                >
+                  {area === 'ALL' ? '🌐 Semua Area' : `📍 ${area}`}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 text-xs font-black text-amber-300">
+              <i className="fas fa-store text-amber-400"></i>
+              <span>Outlet Aktif: {lockedOutlet}</span>
+            </div>
+          )}
 
           {/* Search Outlet or Staff */}
           <div className="relative min-w-[200px]">
             <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
             <input
               type="text"
-              placeholder="Cari outlet atau staff..."
+              placeholder={isOutletLocked ? 'Cari nama staff...' : 'Cari outlet atau staff...'}
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-amber-500"
@@ -1180,7 +1203,7 @@ export const RegionalWeeklyOvertimeRecapTable: React.FC<Props> = ({
                 {/* GRAND TOTAL REGIONAL ROW */}
                 <tr className="bg-gradient-to-r from-amber-950/60 via-slate-900 to-amber-950/60 text-white font-black text-xs border-t-2 border-amber-500">
                   <td colSpan={2} className="py-3.5 px-4 uppercase tracking-widest text-amber-300">
-                    🏆 GRAND TOTAL REGIONAL
+                    {isOutletLocked ? `🏆 TOTAL ${lockedOutlet}` : '🏆 GRAND TOTAL REGIONAL'}
                   </td>
                   <td className="py-3.5 px-3 text-center text-amber-300">
                     {regionalSummary.totalStaff}

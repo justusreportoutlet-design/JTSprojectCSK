@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { AppState, Outlet } from '../types';
-import { OUTLETS, REGIONAL_AREAS, MONTHS, INITIAL_STATE } from '../constants';
+import { OUTLETS, REGIONAL_AREAS, MONTHS, INITIAL_STATE, getAreaForOutlet } from '../constants';
 import ExcelJS from 'exceljs';
 import { saveAs } from 'file-saver';
 import { RegionalMatrixReportTable } from './RegionalMatrixReportTable';
@@ -13,6 +13,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
   filterStartDay?: number;
@@ -54,13 +55,14 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast,
   filterStartDay = 1,
   filterEndDay
 }) => {
-  const [localArea, setLocalArea] = useState<string>(selectedArea || 'ALL');
-  const [localOutlet, setLocalOutlet] = useState<string>(selectedOutlet || '');
+  const [localArea, setLocalArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  const [localOutlet, setLocalOutlet] = useState<string>(lockedOutlet || selectedOutlet || '');
   const [startDay, setStartDay] = useState<number>(filterStartDay || 1);
   const daysInMonth = new Date(selectedYear, selectedMonth + 1, 0).getDate();
   const [endDay, setEndDay] = useState<number>(filterEndDay || daysInMonth);
@@ -70,12 +72,14 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
   const [activeReportTab, setActiveReportTab] = useState<'CATEGORY_RECAP' | 'COMMODITY_BREAKDOWN' | 'MATRIX_HARIAN' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_LAST_WEEK' | 'COMPARE_LAST_MONTH'>('CATEGORY_RECAP');
 
   React.useEffect(() => {
-    if (selectedArea) setLocalArea(selectedArea);
-  }, [selectedArea]);
+    if (lockedOutlet) setLocalArea('ALL');
+    else if (selectedArea) setLocalArea(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    if (selectedOutlet !== undefined) setLocalOutlet(selectedOutlet);
-  }, [selectedOutlet]);
+    if (lockedOutlet) setLocalOutlet(lockedOutlet);
+    else if (selectedOutlet !== undefined) setLocalOutlet(selectedOutlet);
+  }, [selectedOutlet, lockedOutlet]);
 
   React.useEffect(() => {
     if (filterEndDay) setEndDay(filterEndDay);
@@ -144,6 +148,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
   // Determine list of displayed outlets
   const displayedOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet as Outlet];
     let list: Outlet[] = [...OUTLETS];
     if (localArea !== 'ALL' && REGIONAL_AREAS[localArea]) {
       list = REGIONAL_AREAS[localArea];
@@ -152,14 +157,13 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
       list = list.filter(o => o === localOutlet);
     }
     return list;
-  }, [localArea, localOutlet]);
+  }, [lockedOutlet, localArea, localOutlet]);
 
   // Aggregate rows per outlet
   const rows: OutletPattyCashRow[] = useMemo(() => {
     return displayedOutlets.map(outlet => {
       const st = getOutletState(outlet);
-      const area = REGIONAL_AREAS['JAKARTA'].includes(outlet) ? 'JAKARTA' :
-                   REGIONAL_AREAS['TANGGERANG'].includes(outlet) ? 'TANGGERANG' : 'BEKASI & CIBUBUR';
+      const area = getAreaForOutlet(outlet);
 
       let nonCommodity = 0;
       let commodity = 0;
@@ -277,18 +281,24 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
   // Group rows by Area
   const areaGroups = useMemo(() => {
+    if (lockedOutlet) {
+      return [{
+        areaName: getAreaForOutlet(lockedOutlet),
+        rows
+      }];
+    }
     const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
     if (localArea !== 'ALL' && REGIONAL_AREAS[localArea]) {
       return [{
         areaName: localArea,
-        rows: rows.filter(r => (REGIONAL_AREAS[localArea] || []).includes(r.outlet))
+        rows: rows.filter(r => getAreaForOutlet(r.outlet) === localArea || (REGIONAL_AREAS[localArea] || []).includes(r.outlet))
       }];
     }
     return areas.map(a => ({
       areaName: a,
-      rows: rows.filter(r => (REGIONAL_AREAS[a] || []).includes(r.outlet))
+      rows: rows.filter(r => getAreaForOutlet(r.outlet) === a || (REGIONAL_AREAS[a] || []).includes(r.outlet))
     })).filter(g => g.rows.length > 0);
-  }, [localArea, rows]);
+  }, [lockedOutlet, localArea, rows]);
 
   // Grand Total Regional
   const grandTotal = useMemo(() => {
@@ -471,12 +481,14 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
   // Copy WhatsApp
   const handleCopyWhatsApp = () => {
-    let text = `*💼 REKAPITULASI PATTY CASH REGIONAL SHABU HACHI*\n`;
+    let text = lockedOutlet
+      ? `*💼 REKAPITULASI PATTY CASH — ${lockedOutlet}*\n`
+      : `*💼 REKAPITULASI PATTY CASH REGIONAL SHABU HACHI*\n`;
     text += `*Periode:* ${monthName} ${selectedYear} (Tgl ${startDay} - ${endDay})\n`;
-    text += `*Area:* ${localArea}\n`;
+    text += lockedOutlet ? `*Outlet:* ${lockedOutlet}\n` : `*Area:* ${localArea}\n`;
     text += `------------------------------------\n\n`;
 
-    text += `*📊 RINGKASAN REGIONAL:*\n`;
+    text += `*📊 RINGKASAN ${lockedOutlet || 'REGIONAL'}:*\n`;
     text += `• Total Realisasi: *Rp ${grandTotal.totalSpend.toLocaleString('id-ID')}*\n`;
     text += `• Total Plafond Budget: *Rp ${grandTotal.budget.toLocaleString('id-ID')}*\n`;
     text += `• Sisa Budget: *Rp ${grandTotal.remaining.toLocaleString('id-ID')}*\n`;
@@ -526,7 +538,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
               </span>
               <div>
                 <h2 className="text-xl sm:text-2xl font-black text-white tracking-tight uppercase">
-                  Laporan Rekapitulasi Patty Cash Regional per Outlet
+                  {lockedOutlet ? `Laporan Rekapitulasi Patty Cash — ${lockedOutlet}` : 'Laporan Rekapitulasi Patty Cash Regional per Outlet'}
                 </h2>
                 <p className="text-xs text-slate-400 font-bold mt-0.5">
                   Periode: {monthName} {selectedYear} (Tanggal {startDay} - {endDay}) • Sesuai Data Input Outlet
@@ -557,7 +569,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mt-6">
           <div className="bg-slate-950/70 border border-white/10 p-4 rounded-2xl">
             <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-              <span>Total Belanja Regional</span>
+              <span>Total Belanja {lockedOutlet ? 'Outlet' : 'Regional'}</span>
               <i className="fas fa-receipt text-amber-400"></i>
             </div>
             <div className="text-2xl sm:text-3xl font-black text-amber-400 mt-1">
@@ -570,7 +582,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
           <div className="bg-slate-950/70 border border-white/10 p-4 rounded-2xl">
             <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-              <span>Plafond Budget Regional</span>
+              <span>Plafond Budget {lockedOutlet ? 'Outlet' : 'Regional'}</span>
               <i className="fas fa-money-bill-wave text-emerald-400"></i>
             </div>
             <div className="text-2xl sm:text-3xl font-black text-white mt-1">
@@ -583,7 +595,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
           <div className="bg-slate-950/70 border border-white/10 p-4 rounded-2xl">
             <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-              <span>Sisa Budget Regional</span>
+              <span>Sisa Budget {lockedOutlet ? 'Outlet' : 'Regional'}</span>
               <i className="fas fa-piggy-bank text-indigo-400"></i>
             </div>
             <div className={`text-2xl sm:text-3xl font-black mt-1 ${grandTotal.remaining >= 0 ? 'text-indigo-300' : 'text-rose-400'}`}>
@@ -596,7 +608,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
           <div className="bg-slate-950/70 border border-white/10 p-4 rounded-2xl">
             <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-              <span>% Realisasi Regional</span>
+              <span>% Realisasi {lockedOutlet ? 'Outlet' : 'Regional'}</span>
               <i className="fas fa-chart-pie text-cyan-400"></i>
             </div>
             <div className="text-2xl sm:text-3xl font-black text-cyan-300 mt-1">
@@ -728,9 +740,10 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
             data={data}
             selectedMonth={selectedMonth}
             selectedYear={selectedYear}
-            selectedArea={localArea}
-            selectedOutlet={localOutlet}
-            onSelectOutlet={onSelectOutlet || setLocalOutlet}
+            selectedArea={lockedOutlet ? 'ALL' : localArea}
+            selectedOutlet={lockedOutlet || localOutlet}
+            lockedOutlet={lockedOutlet}
+            onSelectOutlet={lockedOutlet ? undefined : (onSelectOutlet || setLocalOutlet)}
             showToast={showToast}
           />
         </div>
@@ -738,17 +751,18 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
 
       {activeReportTab !== 'CATEGORY_RECAP' && activeReportTab !== 'COMMODITY_BREAKDOWN' && (
         <RegionalMatrixReportTable
-          title="Laporan Rekapitulasi Patty Cash Regional"
+          title={lockedOutlet ? `Laporan Rekapitulasi Patty Cash — ${lockedOutlet}` : 'Laporan Rekapitulasi Patty Cash Regional'}
           subtitle="Laporan konsolidasi Patty Cash: Matriks Tanggal Harian (1-31), Weekly (W1-W5), Bulanan (Jan-Des), YTD Kumulatif, Compare Last Week & Compare Last Month"
-          badgeLabel="Regional Patty Cash"
+          badgeLabel={lockedOutlet ? `Patty Cash • ${lockedOutlet}` : 'Regional Patty Cash'}
           icon="fa-receipt"
           themeColor="amber"
           allOutletsData={allOutletsData || {}}
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedArea={localArea}
-          selectedOutlet={localOutlet}
-          onSelectOutlet={onSelectOutlet || setLocalOutlet}
+          selectedArea={lockedOutlet ? 'ALL' : localArea}
+          selectedOutlet={lockedOutlet || localOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={lockedOutlet ? undefined : (onSelectOutlet || setLocalOutlet)}
           showToast={showToast}
           initialViewMode={
             activeReportTab === 'MATRIX_HARIAN'
@@ -830,27 +844,33 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
         <>
           {/* FILTER & DATE CONTROLS */}
       <div className="bg-slate-900/80 p-4 rounded-2xl border border-white/10 flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-2">
-          <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
-          {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
-            <button
-              key={area}
-              onClick={() => {
-                setLocalArea(area);
-                if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
-                  setLocalOutlet('');
-                }
-              }}
-              className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer ${
-                localArea === area
-                  ? 'bg-amber-600 text-white shadow-md shadow-amber-600/20'
-                  : 'bg-slate-950 text-slate-400 hover:text-white border border-white/5'
-              }`}
-            >
-              {area === 'ALL' ? '🌐 Semua Area' : `📍 ${area}`}
-            </button>
-          ))}
-        </div>
+        {!lockedOutlet ? (
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-[10px] font-black text-slate-500 uppercase tracking-widest">Filter Area:</span>
+            {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+              <button
+                key={area}
+                onClick={() => {
+                  setLocalArea(area);
+                  if (area !== 'ALL' && localOutlet && !REGIONAL_AREAS[area]?.includes(localOutlet as Outlet)) {
+                    setLocalOutlet('');
+                  }
+                }}
+                className={`px-3 py-1 rounded-lg text-[11px] font-black uppercase tracking-wider transition-all cursor-pointer ${
+                  localArea === area
+                    ? 'bg-amber-600 text-white shadow-md shadow-amber-600/20'
+                    : 'bg-slate-950 text-slate-400 hover:text-white border border-white/5'
+                }`}
+              >
+                {area === 'ALL' ? '🌐 Semua Area' : `📍 ${area}`}
+              </button>
+            ))}
+          </div>
+        ) : (
+          <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-amber-500/10 border border-amber-500/30 text-amber-300 text-xs font-black uppercase">
+            <i className="fas fa-store"></i> Outlet: {lockedOutlet}
+          </div>
+        )}
 
         {/* Date Range quick buttons */}
         <div className="flex items-center gap-2">
@@ -878,16 +898,18 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
         </div>
 
         {/* Search Bar */}
-        <div className="relative min-w-[200px]">
-          <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-          <input
-            type="text"
-            placeholder="Cari outlet..."
-            value={searchQuery}
-            onChange={(e) => setSearchQuery(e.target.value)}
-            className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-amber-500"
-          />
-        </div>
+        {!lockedOutlet && (
+          <div className="relative min-w-[200px]">
+            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+            <input
+              type="text"
+              placeholder="Cari outlet..."
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500 outline-none focus:border-amber-500"
+            />
+          </div>
+        )}
       </div>
 
       {/* REGIONAL TABLE */}
@@ -1074,7 +1096,7 @@ export const RegionalPattyCashRecapTable: React.FC<Props> = ({
               {/* GRAND TOTAL REGIONAL ROW */}
               <tr className="bg-gradient-to-r from-amber-950/60 via-slate-900 to-amber-950/60 text-white font-black text-xs border-t-2 border-amber-500">
                 <td colSpan={2} className="py-3.5 px-4 uppercase tracking-widest text-amber-300">
-                  🏆 GRAND TOTAL REGIONAL
+                  {lockedOutlet ? `🏆 TOTAL ${lockedOutlet}` : '🏆 GRAND TOTAL REGIONAL'}
                 </td>
                 <td className="py-3.5 px-3 text-right font-mono text-amber-300">Rp {(grandTotal.nonCommodity / 1000).toLocaleString('id-ID')}k</td>
                 <td className="py-3.5 px-3 text-right font-mono text-amber-300">Rp {(grandTotal.commodity / 1000).toLocaleString('id-ID')}k</td>

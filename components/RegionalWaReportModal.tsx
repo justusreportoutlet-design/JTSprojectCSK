@@ -24,6 +24,7 @@ interface Props {
   initialScope?: WaReportScope;
   initialSelectedOutlet?: string;
   initialSelectedArea?: string;
+  lockedOutlet?: string;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
 
@@ -37,19 +38,25 @@ export const RegionalWaReportModal: React.FC<Props> = ({
   initialScope = 'SELECTED',
   initialSelectedOutlet = 'SH CIPETE',
   initialSelectedArea = 'JAKARTA',
+  lockedOutlet,
   showToast
 }) => {
-  const [reportScope, setReportScope] = useState<WaReportScope>(initialScope || 'SELECTED');
+  const isOutletLocked = Boolean(lockedOutlet && lockedOutlet !== 'ALL');
+  const [reportScope, setReportScope] = useState<WaReportScope>(isOutletLocked ? 'SELECTED' : (initialScope || 'SELECTED'));
   const [reportPeriod, setReportPeriod] = useState<WaReportPeriod>('MTD');
-  const [selectedOutlet, setSelectedOutlet] = useState<string>(initialSelectedOutlet || 'SH CIPETE');
-  const [selectedArea, setSelectedArea] = useState<string>(initialSelectedArea || 'JAKARTA');
+  const [selectedOutlet, setSelectedOutlet] = useState<string>(lockedOutlet || initialSelectedOutlet || 'SH CIPETE');
+  const [selectedArea, setSelectedArea] = useState<string>(lockedOutlet ? (getAreaForOutlet(lockedOutlet) || initialSelectedArea || 'JAKARTA') : (initialSelectedArea || 'JAKARTA'));
   const [isCopied, setIsCopied] = useState<boolean>(false);
 
   React.useEffect(() => {
-    if (initialScope) {
+    if (isOutletLocked && lockedOutlet) {
+      setReportScope('SELECTED');
+      setSelectedOutlet(lockedOutlet);
+      setSelectedArea(getAreaForOutlet(lockedOutlet) || 'JAKARTA');
+    } else if (initialScope) {
       setReportScope(initialScope);
     }
-  }, [initialScope, isOpen]);
+  }, [initialScope, isOpen, isOutletLocked, lockedOutlet]);
 
   const activeRegionalAreas = useMemo(() => getActiveRegionalAreas(), []);
 
@@ -64,12 +71,16 @@ export const RegionalWaReportModal: React.FC<Props> = ({
   }, [allOutletsData]);
 
   React.useEffect(() => {
+    if (isOutletLocked && lockedOutlet) {
+      setSelectedOutlet(lockedOutlet);
+      return;
+    }
     if (initialSelectedOutlet && activeOutlets.includes(initialSelectedOutlet)) {
       setSelectedOutlet(initialSelectedOutlet);
     } else if (activeOutlets.length > 0 && !activeOutlets.includes(selectedOutlet)) {
       setSelectedOutlet(activeOutlets[0]);
     }
-  }, [initialSelectedOutlet, activeOutlets]);
+  }, [initialSelectedOutlet, activeOutlets, isOutletLocked, lockedOutlet]);
 
   React.useEffect(() => {
     if (initialSelectedArea) {
@@ -150,13 +161,13 @@ export const RegionalWaReportModal: React.FC<Props> = ({
             </div>
             <div>
               <h3 className="text-lg sm:text-xl font-black text-white uppercase italic tracking-tight flex items-center gap-2">
-                <span>Template WA Report Regional</span>
+                <span>{isOutletLocked ? `Template WA Report (${lockedOutlet})` : 'Template WA Report Regional'}</span>
                 <span className="text-[10px] font-black not-italic bg-emerald-500/20 text-emerald-400 border border-emerald-500/30 px-2.5 py-0.5 rounded-full uppercase tracking-wider">
                   {MONTHS[selectedMonth]} {selectedYear}
                 </span>
               </h3>
               <p className="text-[10px] font-bold text-slate-400 uppercase tracking-widest mt-0.5">
-                Rekapitulasi Outlet, Area & Seluruh Regional
+                {isOutletLocked ? `Rekapitulasi Khusus Outlet ${lockedOutlet}` : 'Rekapitulasi Outlet, Area & Seluruh Regional'}
               </p>
             </div>
           </div>
@@ -174,81 +185,90 @@ export const RegionalWaReportModal: React.FC<Props> = ({
           
           {/* Row 1: Scope Selection (Outlet, Area, All) */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Cakupan:</span>
-              <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-white/10">
-                <button
-                  type="button"
-                  onClick={() => setReportScope('SELECTED')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
-                    reportScope === 'SELECTED'
-                      ? 'bg-emerald-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <i className="fas fa-store text-[10px]"></i>
-                  <span>Outlet Terpilih</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReportScope('AREA')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
-                    reportScope === 'AREA'
-                      ? 'bg-amber-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <i className="fas fa-map-marker-alt text-[10px]"></i>
-                  <span>Area</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setReportScope('ALL')}
-                  className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
-                    reportScope === 'ALL'
-                      ? 'bg-indigo-600 text-white shadow-md'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  <i className="fas fa-layer-group text-[10px]"></i>
-                  <span>Seluruh Outlet</span>
-                </button>
+            {isOutletLocked ? (
+              <div className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 text-xs font-black uppercase tracking-wider">
+                <i className="fas fa-store text-[11px]"></i>
+                <span>Outlet Aktif: {lockedOutlet}</span>
               </div>
-            </div>
+            ) : (
+              <>
+                <div className="flex items-center gap-2">
+                  <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Cakupan:</span>
+                  <div className="flex items-center gap-1.5 bg-slate-900 p-1 rounded-xl border border-white/10">
+                    <button
+                      type="button"
+                      onClick={() => setReportScope('SELECTED')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                        reportScope === 'SELECTED'
+                          ? 'bg-emerald-600 text-white shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <i className="fas fa-store text-[10px]"></i>
+                      <span>Outlet Terpilih</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportScope('AREA')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                        reportScope === 'AREA'
+                          ? 'bg-amber-600 text-white shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <i className="fas fa-map-marker-alt text-[10px]"></i>
+                      <span>Area</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportScope('ALL')}
+                      className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase tracking-wider transition-all flex items-center gap-1.5 cursor-pointer ${
+                        reportScope === 'ALL'
+                          ? 'bg-indigo-600 text-white shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      <i className="fas fa-layer-group text-[10px]"></i>
+                      <span>Seluruh Outlet</span>
+                    </button>
+                  </div>
+                </div>
 
-            {/* Target Selectors */}
-            {reportScope === 'SELECTED' && (
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Outlet:</span>
-                <select
-                  value={selectedOutlet}
-                  onChange={(e) => setSelectedOutlet(e.target.value)}
-                  className="bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-1.5 text-emerald-300 font-black text-xs outline-none uppercase cursor-pointer"
-                >
-                  {activeOutlets.map(oName => (
-                    <option key={oName} value={oName} className="bg-slate-900 text-white">
-                      {oName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-            )}
+                {/* Target Selectors */}
+                {reportScope === 'SELECTED' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Outlet:</span>
+                    <select
+                      value={selectedOutlet}
+                      onChange={(e) => setSelectedOutlet(e.target.value)}
+                      className="bg-slate-900 border border-emerald-500/40 rounded-xl px-3 py-1.5 text-emerald-300 font-black text-xs outline-none uppercase cursor-pointer"
+                    >
+                      {activeOutlets.map(oName => (
+                        <option key={oName} value={oName} className="bg-slate-900 text-white">
+                          {oName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
 
-            {reportScope === 'AREA' && (
-              <div className="flex items-center gap-2">
-                <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Pilih Area:</span>
-                <select
-                  value={selectedArea}
-                  onChange={(e) => setSelectedArea(e.target.value)}
-                  className="bg-slate-900 border border-amber-500/40 rounded-xl px-3 py-1.5 text-amber-300 font-black text-xs outline-none uppercase cursor-pointer"
-                >
-                  {Object.keys(activeRegionalAreas).map(aName => (
-                    <option key={aName} value={aName} className="bg-slate-900 text-white">
-                      {aName} ({activeRegionalAreas[aName]?.length || 0} Outlet)
-                    </option>
-                  ))}
-                </select>
-              </div>
+                {reportScope === 'AREA' && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Pilih Area:</span>
+                    <select
+                      value={selectedArea}
+                      onChange={(e) => setSelectedArea(e.target.value)}
+                      className="bg-slate-900 border border-amber-500/40 rounded-xl px-3 py-1.5 text-amber-300 font-black text-xs outline-none uppercase cursor-pointer"
+                    >
+                      {Object.keys(activeRegionalAreas).map(aName => (
+                        <option key={aName} value={aName} className="bg-slate-900 text-white">
+                          {aName} ({activeRegionalAreas[aName]?.length || 0} Outlet)
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+              </>
             )}
           </div>
 

@@ -88,6 +88,7 @@ interface Props {
   globalData: AppState;
   isPreviewMode?: boolean;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   selectedArea?: string;
   onSelectArea?: (area: string) => void;
@@ -130,12 +131,14 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
   globalData,
   isPreviewMode,
   selectedOutlet,
+  lockedOutlet,
   onSelectOutlet,
   selectedArea,
   onSelectArea,
   showToast,
   onUpdate,
 }) => {
+  const effectiveOutlet = lockedOutlet || selectedOutlet;
   const safeSelectedYear = (!rawSelectedYear || isNaN(Number(rawSelectedYear))) 
     ? new Date().getFullYear() 
     : Number(rawSelectedYear);
@@ -181,15 +184,18 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
 
   // Determine target outlets based on area / outlet filter
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet];
+    }
     if (selectedOutlet && selectedOutlet !== 'ALL') {
-      return activeNames.filter(o => o === selectedOutlet);
+      return [selectedOutlet];
     }
     if (selectedArea && selectedArea !== 'ALL') {
       const areaList = activeRegionalAreas[selectedArea] || [];
       return areaList.filter(o => activeNames.includes(o));
     }
     return activeNames;
-  }, [selectedOutlet, selectedArea, activeNames, activeRegionalAreas]);
+  }, [lockedOutlet, selectedOutlet, selectedArea, activeNames, activeRegionalAreas]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const daysInMonth = useMemo(() => {
@@ -1168,7 +1174,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
         <div>
           <div className="flex items-center gap-2">
             <span className="px-2.5 py-0.5 rounded-lg bg-indigo-500/20 text-indigo-300 border border-indigo-500/30 text-[9px] font-black uppercase tracking-wider">
-              Executive Regional Dashboard
+              {lockedOutlet ? `Executive Outlet Dashboard (${lockedOutlet})` : 'Executive Regional Dashboard'}
             </span>
             <span className="text-slate-500 text-xs">•</span>
             <span className="text-xs font-bold text-slate-300">
@@ -1176,7 +1182,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
             </span>
           </div>
           <h2 className="text-2xl font-black text-white uppercase italic tracking-tighter mt-1">
-            Regional Summary & Outlet Performance
+            {lockedOutlet ? `Ringkasan & Performa Outlet (${lockedOutlet})` : 'Regional Summary & Outlet Performance'}
           </h2>
           <p className="text-xs text-slate-400">
             Konsolidasi data operasional, revenue vs budget, forecast sisa hari, rasio belanja, dan laporan 1 tahun.
@@ -1380,7 +1386,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
           monthName={MONTH_NAMES[selectedMonth]}
           selectedYear={selectedYear}
           selectedMonth={selectedMonth}
-          onSelectOutlet={onSelectOutlet}
+          selectedArea={lockedOutlet ? 'ALL' : selectedArea}
+          selectedOutlet={effectiveOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={lockedOutlet ? undefined : onSelectOutlet}
           showToast={showToast}
         />
       )}
@@ -1527,7 +1536,7 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
               <tfoot>
                 <tr className="bg-slate-900 text-xs font-black border-t-2 border-indigo-500 text-white">
                   <td className="p-4 text-center border-r border-white/10" colSpan={3}>
-                    TOTAL REGIONAL
+                    {lockedOutlet ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL'}
                   </td>
                   <td className="p-4 text-right font-mono text-emerald-400 border-r border-white/10 bg-emerald-950/30">
                     Rp {regionalTotals.totalRevenue.toLocaleString('id-ID')}
@@ -1678,9 +1687,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
           allOutletsData={data}
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedArea={selectedArea}
-          selectedOutlet={selectedOutlet}
-          onSelectOutlet={onSelectOutlet}
+          selectedArea={lockedOutlet ? 'ALL' : selectedArea}
+          selectedOutlet={effectiveOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={lockedOutlet ? undefined : onSelectOutlet}
           showToast={showToast}
         />
       )}
@@ -1691,9 +1701,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
           allOutletsData={data}
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedArea={selectedArea}
-          selectedOutlet={selectedOutlet}
-          onSelectOutlet={onSelectOutlet}
+          selectedArea={lockedOutlet ? 'ALL' : selectedArea}
+          selectedOutlet={effectiveOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={lockedOutlet ? undefined : onSelectOutlet}
           showToast={showToast}
         />
       )}
@@ -1713,10 +1724,10 @@ export const RegionalSummaryDashboard: React.FC<Props> = ({
                 </div>
                 <h3 className="text-xl font-black text-white uppercase italic tracking-tight mt-1 flex items-center gap-3">
                   <i className="fas fa-calendar-alt text-amber-400"></i>
-                  Laporan Revenue Bulanan Regional Dalam 1 Tahun
+                  {lockedOutlet ? `Laporan Revenue Bulanan ${lockedOutlet} (1 Tahun)` : 'Laporan Revenue Bulanan Regional Dalam 1 Tahun'}
                 </h3>
                 <p className="text-xs text-slate-400 mt-1">
-                  Matriks komparasi omset per outlet dari Januari hingga Desember serta akumulasi total 1 tahun (YTD).
+                  Matriks komparasi omset dari Januari hingga Desember serta akumulasi total 1 tahun (YTD).
                 </p>
               </div>
 

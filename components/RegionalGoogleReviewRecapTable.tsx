@@ -10,6 +10,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -43,9 +44,11 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const effectiveOutlet = lockedOutlet || selectedOutlet;
   const [searchTerm, setSearchTerm] = useState('');
   const [activeAreaFilter, setActiveAreaFilter] = useState(selectedArea || 'ALL');
   const [viewMode, setViewMode] = useState<'MATRIX' | 'STARS' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_LAST_WEEK'>('MATRIX');
@@ -62,7 +65,9 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
   // Process Google Review data per outlet
   const outletRecaps = useMemo<OutletGoogleReviewRecap[]>(() => {
-    const activeNames = Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
+    const activeNames = lockedOutlet
+      ? [lockedOutlet]
+      : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(allOutletsData || {})]));
     return activeNames.map(outletName => {
       const outletMonths = findOutletData(allOutletsData, outletName) || {};
       const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
@@ -144,20 +149,20 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
         daysRecorded: datesFound.size
       };
     });
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey]);
+  }, [allOutletsData, selectedMonth, selectedYear, monthKey, lockedOutlet]);
 
   // Filter recaps
   const filteredRecaps = useMemo(() => {
     return outletRecaps.filter(item => {
-      if (activeAreaFilter !== 'ALL' && item.area !== activeAreaFilter) return false;
-      if (selectedOutlet && selectedOutlet !== 'ALL' && item.outlet !== selectedOutlet) return false;
-      if (searchTerm) {
+      if (!lockedOutlet && activeAreaFilter !== 'ALL' && item.area !== activeAreaFilter) return false;
+      if (effectiveOutlet && effectiveOutlet !== 'ALL' && item.outlet !== effectiveOutlet) return false;
+      if (!lockedOutlet && searchTerm) {
         const q = searchTerm.toLowerCase();
         return item.outlet.toLowerCase().includes(q) || item.area.toLowerCase().includes(q);
       }
       return true;
     });
-  }, [outletRecaps, activeAreaFilter, selectedOutlet, searchTerm]);
+  }, [outletRecaps, activeAreaFilter, effectiveOutlet, searchTerm, lockedOutlet]);
 
   // Group by Area
   const groupedByArea = useMemo(() => {
@@ -224,10 +229,13 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
   const dailyMatrix = useMemo(() => {
     const matrix: Record<string, Record<number, { count: number; rating: number; achievement: number; hasData: boolean }>> = {};
+    const targetList = lockedOutlet
+      ? [lockedOutlet]
+      : Array.from(new Set([...OUTLETS, ...outletRecaps.map(r => r.outlet)]));
 
-    OUTLETS.forEach(outletName => {
-      const outletMonths = allOutletsData?.[outletName] || {};
-      const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
+    targetList.forEach(outletName => {
+      const outletMonths = findOutletData(allOutletsData, outletName) || {};
+      const mData = getOutletMonthData(outletMonths, selectedMonth, selectedYear) || {};
       const dailyGR: Record<string, any> = {
         ...(outletMonths.dailyGoogleReview || {}),
         ...(mData.dailyGoogleReview || {})
@@ -282,7 +290,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
     });
 
     return matrix;
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth]);
+  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth, lockedOutlet, outletRecaps]);
 
   const regionalDailyTotals = useMemo(() => {
     const totals: Record<number, { totalReviews: number; avgRating: number; avgAchievement: number; outletsWithData: number }> = {};
@@ -469,10 +477,12 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
           </div>
           <h2 className="text-2xl font-black text-white uppercase italic tracking-tighter mt-1 flex items-center gap-3">
             <i className="fas fa-star text-amber-400"></i>
-            Tabel Rekapan Google Review Regional
+            {lockedOutlet ? `Rekapan Google Review (${lockedOutlet})` : 'Tabel Rekapan Google Review Regional'}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            Konsolidasi Total Review, Rating MTD, Bintang 1-5, dan Capaian Target sesuai input Admin Panel masing-masing outlet.
+            {lockedOutlet
+              ? `Monitoring Total Review, Rating MTD, Bintang 1-5, dan Capaian Target khusus outlet ${lockedOutlet}.`
+              : 'Konsolidasi Total Review, Rating MTD, Bintang 1-5, dan Capaian Target sesuai input Admin Panel masing-masing outlet.'}
           </p>
         </div>
 
@@ -547,29 +557,33 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
             </button>
           </div>
 
-          {/* Area Filter */}
-          <select
-            value={activeAreaFilter}
-            onChange={(e) => setActiveAreaFilter(e.target.value)}
-            className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
-          >
-            <option value="ALL">Semua Area</option>
-            <option value="JAKARTA">JAKARTA</option>
-            <option value="TANGGERANG">TANGGERANG</option>
-            <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
-          </select>
+          {!lockedOutlet && (
+            <>
+              {/* Area Filter */}
+              <select
+                value={activeAreaFilter}
+                onChange={(e) => setActiveAreaFilter(e.target.value)}
+                className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
+              >
+                <option value="ALL">Semua Area</option>
+                <option value="JAKARTA">JAKARTA</option>
+                <option value="TANGGERANG">TANGGERANG</option>
+                <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
+              </select>
 
-          {/* Search */}
-          <div className="relative">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              placeholder="Cari outlet..."
-              value={searchTerm}
-              onChange={e => setSearchTerm(e.target.value)}
-              className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
-            />
-          </div>
+              {/* Search */}
+              <div className="relative">
+                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  placeholder="Cari outlet..."
+                  value={searchTerm}
+                  onChange={e => setSearchTerm(e.target.value)}
+                  className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
+                />
+              </div>
+            </>
+          )}
 
           {/* Export Excel */}
           <button
@@ -583,7 +597,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
 
       {(viewMode === 'WEEKLY' || viewMode === 'MONTHLY' || viewMode === 'YTD' || viewMode === 'COMPARE_LAST_WEEK') && (
         <RegionalMatrixReportTable
-          title="Laporan Rekapitulasi Google Review Regional"
+          title={lockedOutlet ? `Laporan Rekapitulasi Google Review (${lockedOutlet})` : 'Laporan Rekapitulasi Google Review Regional'}
           description="Laporan konsolidasi Google Review: Matriks Tanggal Harian (1-31), Weekly (W1-W5), Bulanan (Jan-Des), YTD Kumulatif, dan Compare Last Week"
           moduleName="Google Review (Jumlah Ulasan)"
           valueUnit="QTY"
@@ -594,9 +608,10 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
           allOutletsData={allOutletsData || {}}
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedArea={activeAreaFilter}
-          selectedOutlet={selectedOutlet}
-          onSelectOutlet={onSelectOutlet}
+          selectedArea={lockedOutlet ? 'ALL' : activeAreaFilter}
+          selectedOutlet={effectiveOutlet}
+          lockedOutlet={lockedOutlet}
+          onSelectOutlet={lockedOutlet ? undefined : onSelectOutlet}
           showToast={showToast}
           initialViewMode={viewMode === 'WEEKLY' ? 'WEEKLY' : viewMode === 'MONTHLY' ? 'MONTHLY' : viewMode === 'YTD' ? 'YTD' : 'COMPARE_LAST_WEEK'}
           extractDailyValue={(outletMonths, dateStr) => {
@@ -785,8 +800,8 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
                       return (
                         <tr
                           key={it.outlet}
-                          onClick={() => onSelectOutlet && onSelectOutlet(it.outlet)}
-                          className="hover:bg-amber-600/10 cursor-pointer transition-colors group"
+                          onClick={() => !lockedOutlet && onSelectOutlet && onSelectOutlet(it.outlet)}
+                          className={`hover:bg-amber-600/10 transition-colors group ${lockedOutlet ? '' : 'cursor-pointer'}`}
                         >
                           <td className="p-2.5 text-center font-mono text-slate-400 border-r border-white/5 sticky left-0 z-20 bg-slate-900 group-hover:bg-slate-800">
                             {idx + 1}
@@ -794,7 +809,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
                           <td className="p-2.5 font-bold text-white border-r border-white/10 sticky left-12 z-20 bg-slate-900 group-hover:bg-slate-800 whitespace-nowrap">
                             <div className="flex items-center justify-between">
                               <span>{it.outlet}</span>
-                              <i className="fas fa-chevron-right text-[9px] text-slate-600 group-hover:text-amber-400 transition-colors"></i>
+                              {!lockedOutlet && <i className="fas fa-chevron-right text-[9px] text-slate-600 group-hover:text-amber-400 transition-colors"></i>}
                             </div>
                           </td>
                           <td className="p-2.5 text-center border-r border-white/5 text-[10px] text-slate-400 font-bold">
@@ -983,7 +998,7 @@ export const RegionalGoogleReviewRecapTable: React.FC<Props> = ({
             <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-amber-500">
               <tr>
                 <td colSpan={2} className="p-3 pl-4 sticky left-0 z-40 bg-slate-950 border-r border-white/10 uppercase text-amber-400">
-                  TOTAL REGIONAL ({grandTotal.outletCount} OUTLET)
+                  {lockedOutlet ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${grandTotal.outletCount} OUTLET)`}
                 </td>
                 <td className="p-3 text-center border-r border-white/5 text-[10px] text-slate-400">
                   {activeAreaFilter}

@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (message: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -31,10 +32,12 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = 'ALL',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [filterOutlet, setFilterOutlet] = useState<string>(selectedOutlet || 'ALL');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const [filterOutlet, setFilterOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [searchStaff, setSearchStaff] = useState<string>('');
   const [minFrequencyFilter, setMinFrequencyFilter] = useState<number>(0);
   const [activeTab, setActiveTab] = useState<'STAFF_RANKING' | 'OUTLET_SUMMARY' | 'TRANSACTIONS'>('STAFF_RANKING');
@@ -54,17 +57,21 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
   }, []);
 
   React.useEffect(() => {
-    if (selectedOutlet) {
+    if (lockedOutlet) {
+      setFilterOutlet(lockedOutlet);
+      if (activeTab === 'OUTLET_SUMMARY') setActiveTab('STAFF_RANKING');
+    } else if (selectedOutlet) {
       setFilterOutlet(selectedOutlet);
     }
-  }, [selectedOutlet]);
+  }, [selectedOutlet, lockedOutlet, activeTab]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth] || 'Bulan';
 
   const activeOutletList = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     return getActiveOutletNames();
-  }, []);
+  }, [lockedOutlet]);
 
   const sourceData = useMemo(() => {
     return allOutletsData || data || {};
@@ -424,13 +431,15 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
               </div>
               <div>
                 <h2 className="text-xl md:text-2xl font-black uppercase tracking-tight text-white flex items-center gap-2">
-                  REGIONAL REKAPAN VOID BILL
+                  {isOutletLocked ? `REKAPAN VOID BILL — ${lockedOutlet}` : 'REGIONAL REKAPAN VOID BILL'}
                   <span className="text-[10px] font-black bg-rose-500/20 text-rose-300 px-2.5 py-0.5 rounded-full border border-rose-500/30">
                     READ-ONLY
                   </span>
                 </h2>
                 <p className="text-slate-400 text-xs font-bold uppercase tracking-widest">
-                  Akumulasi Kesalahan Void Staff Seluruh Outlet • Periode {monthName} {selectedYear}
+                  {isOutletLocked
+                    ? `Akumulasi Kesalahan Void Staff Outlet ${lockedOutlet} • Periode ${monthName} ${selectedYear}`
+                    : `Akumulasi Kesalahan Void Staff Seluruh Outlet • Periode ${monthName} ${selectedYear}`}
                 </p>
               </div>
             </div>
@@ -456,7 +465,9 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
         {/* TOTAL REGIONAL AMOUNT */}
         <div className="glass-card p-5 bg-slate-900/80 border border-rose-500/20 rounded-2xl relative overflow-hidden group hover:border-rose-500/40 transition-all">
           <div className="flex items-center justify-between text-slate-400 mb-2">
-            <span className="text-[10px] font-black uppercase tracking-widest">Total Void Regional</span>
+            <span className="text-[10px] font-black uppercase tracking-widest">
+              {isOutletLocked ? `Total Void ${lockedOutlet}` : 'Total Void Regional'}
+            </span>
             <i className="fas fa-sack-xmark text-rose-400 text-lg"></i>
           </div>
           <div className="text-2xl lg:text-3xl font-black text-white tracking-tight">
@@ -464,7 +475,9 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
           </div>
           <div className="text-[9px] text-slate-400 font-bold mt-2 flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-rose-500"></span>
-            Akumulasi seluruh outlet periode {monthName} {selectedYear}
+            {isOutletLocked
+              ? `Akumulasi outlet ${lockedOutlet} periode ${monthName} ${selectedYear}`
+              : `Akumulasi seluruh outlet periode ${monthName} ${selectedYear}`}
           </div>
         </div>
 
@@ -479,7 +492,7 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
           </div>
           <div className="text-[9px] text-slate-400 font-bold mt-2 flex items-center gap-1.5">
             <span className="w-1.5 h-1.5 rounded-full bg-amber-500"></span>
-            Total pembatalan bill tercatat di regional
+            {isOutletLocked ? `Total pembatalan bill di ${lockedOutlet}` : 'Total pembatalan bill tercatat di regional'}
           </div>
         </div>
 
@@ -535,17 +548,19 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
               <i className="fas fa-ranking-star"></i>
               <span>Akumulasi Staff Sering Void ({staffCumulativeAnalysis.length})</span>
             </button>
-            <button
-              onClick={() => setActiveTab('OUTLET_SUMMARY')}
-              className={`px-4 py-2 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer flex items-center gap-2 ${
-                activeTab === 'OUTLET_SUMMARY'
-                  ? 'bg-rose-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <i className="fas fa-store"></i>
-              <span>Rekapan Per Outlet ({activeOutletList.length})</span>
-            </button>
+            {!isOutletLocked && (
+              <button
+                onClick={() => setActiveTab('OUTLET_SUMMARY')}
+                className={`px-4 py-2 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer flex items-center gap-2 ${
+                  activeTab === 'OUTLET_SUMMARY'
+                    ? 'bg-rose-600 text-white shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fas fa-store"></i>
+                <span>Rekapan Per Outlet ({activeOutletList.length})</span>
+              </button>
+            )}
             <button
               onClick={() => setActiveTab('TRANSACTIONS')}
               className={`px-4 py-2 rounded-lg text-xs font-black uppercase tracking-wider transition-all cursor-pointer flex items-center gap-2 ${
@@ -574,22 +589,29 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
 
         {/* Filter Bar */}
         <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-white/5 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Filter Outlet:</span>
-            <select
-              value={filterOutlet}
-              onChange={e => {
-                setFilterOutlet(e.target.value);
-                onSelectOutlet?.(e.target.value);
-              }}
-              className="bg-slate-950 px-2.5 py-1.5 rounded-lg border border-white/10 text-white text-xs outline-none focus:border-rose-500"
-            >
-              <option value="ALL">Semua Outlet (Regional)</option>
-              {activeOutletList.map(o => (
-                <option key={o} value={o}>{o}</option>
-              ))}
-            </select>
-          </div>
+          {!isOutletLocked ? (
+            <div className="flex items-center gap-2">
+              <span className="text-[10px] font-black text-slate-400 uppercase tracking-widest">Filter Outlet:</span>
+              <select
+                value={filterOutlet}
+                onChange={e => {
+                  setFilterOutlet(e.target.value);
+                  onSelectOutlet?.(e.target.value);
+                }}
+                className="bg-slate-950 px-2.5 py-1.5 rounded-lg border border-white/10 text-white text-xs outline-none focus:border-rose-500"
+              >
+                <option value="ALL">Semua Outlet (Regional)</option>
+                {activeOutletList.map(o => (
+                  <option key={o} value={o}>{o}</option>
+                ))}
+              </select>
+            </div>
+          ) : (
+            <div className="flex items-center gap-1.5 text-[10px] font-black text-rose-300 uppercase">
+              <i className="fas fa-store text-rose-400"></i>
+              <span>{lockedOutlet}</span>
+            </div>
+          )}
 
           {activeTab === 'STAFF_RANKING' && (
             <div className="flex items-center gap-2">
@@ -607,10 +629,10 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
             </div>
           )}
 
-          {(filterOutlet !== 'ALL' || searchStaff || minFrequencyFilter > 0) && (
+          {((!isOutletLocked && filterOutlet !== 'ALL') || searchStaff || minFrequencyFilter > 0) && (
             <button
               onClick={() => {
-                setFilterOutlet('ALL');
+                if (!isOutletLocked) setFilterOutlet('ALL');
                 setSearchStaff('');
                 setMinFrequencyFilter(0);
               }}
@@ -849,7 +871,7 @@ export const RegionalVoidBillRecapTable: React.FC<Props> = ({
           <div className="p-4 border-b border-white/10 flex items-center justify-between bg-slate-950/40">
             <div className="text-xs font-black uppercase tracking-wider text-slate-300 flex items-center gap-2">
               <i className="fas fa-list text-rose-400"></i>
-              Daftar Semua Transaksi Void Bill Regional (Read-Only)
+              {isOutletLocked ? `Daftar Semua Transaksi Void Bill — ${lockedOutlet} (Read-Only)` : 'Daftar Semua Transaksi Void Bill Regional (Read-Only)'}
             </div>
             <span className="text-[10px] font-bold text-slate-400">
               Total {filteredVoidBills.length} data

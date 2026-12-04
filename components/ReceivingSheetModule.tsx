@@ -12,6 +12,7 @@ interface Props {
   allMonthlyData?: Record<string, AppState>;
   filters?: any;
   selectedOutlet?: string;
+  lockedOutlet?: string;
 }
 
 export interface SupplierColDef {
@@ -74,8 +75,10 @@ const ReceivingSheetModule: React.FC<Props> = ({
   showToast,
   allMonthlyData,
   filters,
-  selectedOutlet
+  selectedOutlet: propSelectedOutlet,
+  lockedOutlet
 }) => {
+  const selectedOutlet = lockedOutlet || propSelectedOutlet;
   const currentDate = new Date();
   const [selectedYear, setSelectedYear] = useState<number>(() => {
     if (filters?.year) {

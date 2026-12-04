@@ -13,6 +13,7 @@ interface Props {
   isPreviewMode?: boolean;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
 }
 
 const INDONESIAN_MONTHS = [
@@ -31,7 +32,8 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
   showToast,
   isPreviewMode = false,
   selectedArea: initialArea = 'ALL',
-  selectedOutlet: initialOutlet = ''
+  selectedOutlet: initialOutlet = '',
+  lockedOutlet
 }) => {
   // View Modes:
   // 'PER_TANGGAL' = Tabel Vertikal Matriks Harian (Setiap baris adalah tanggal 1-31, kolom Lunch, Dinner, Total, Target, % Pencapaian)
@@ -48,9 +50,19 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
     }
     return 1;
   });
-  const [internalArea, setInternalArea] = useState<string>(initialArea || 'ALL');
-  const [internalOutlet, setInternalOutlet] = useState<string>(initialOutlet || '');
+  const [internalArea, setInternalArea] = useState<string>(lockedOutlet ? 'ALL' : (initialArea || 'ALL'));
+  const [internalOutlet, setInternalOutlet] = useState<string>(lockedOutlet || initialOutlet || '');
   const [searchOutlet, setSearchOutlet] = useState<string>('');
+
+  React.useEffect(() => {
+    if (lockedOutlet) {
+      setInternalArea('ALL');
+      setInternalOutlet(lockedOutlet);
+    } else {
+      setInternalArea(initialArea || 'ALL');
+      setInternalOutlet(initialOutlet || '');
+    }
+  }, [lockedOutlet, initialArea, initialOutlet]);
 
   const safeYear = (!selectedYear || isNaN(Number(selectedYear))) ? new Date().getFullYear() : Number(selectedYear);
   const safeMonth = (selectedMonth === undefined || selectedMonth === null || isNaN(Number(selectedMonth))) ? new Date().getMonth() : Math.max(0, Math.min(11, Number(selectedMonth)));
@@ -70,6 +82,9 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
 
   // Compute active outlets
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet as Outlet];
+    }
     const baseList = displayedOutlets && displayedOutlets.length > 0 
       ? displayedOutlets 
       : Array.from(new Set([...getActiveOutletNames(), ...Object.keys(data || {})])).filter(o => !data?.[o]?.isDeleted) as Outlet[];
@@ -84,7 +99,7 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
       }
       return true;
     });
-  }, [displayedOutlets, data, internalArea, internalOutlet, searchOutlet]);
+  }, [displayedOutlets, data, internalArea, internalOutlet, searchOutlet, lockedOutlet]);
 
   // Helper to extract Daily Revenue for an outlet
   const extractOutletDailyRevenue = (outletMonths: any, dateStr: string, day: number) => {
@@ -617,34 +632,42 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
 
           {/* Filter Dropdowns */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* Filter Area */}
-            <select
-              value={internalArea}
-              onChange={(e) => {
-                setInternalArea(e.target.value);
-                if (e.target.value !== 'ALL' && internalOutlet && getAreaForOutlet(internalOutlet) !== e.target.value) {
-                  setInternalOutlet('');
-                }
-              }}
-              className="bg-slate-950 border border-amber-500/40 rounded-xl px-2.5 py-1.5 text-amber-300 font-black text-[10px] outline-none tracking-wider uppercase cursor-pointer"
-            >
-              <option value="ALL">🌐 SEMUA AREA</option>
-              <option value="JAKARTA">📍 JAKARTA</option>
-              <option value="TANGGERANG">📍 TANGGERANG</option>
-              <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
-            </select>
+            {lockedOutlet ? (
+              <span className="bg-slate-950 border border-emerald-500/40 rounded-xl px-3 py-1.5 text-emerald-300 font-black text-[10px] tracking-wider uppercase">
+                <i className="fas fa-store mr-1.5"></i>{lockedOutlet}
+              </span>
+            ) : (
+              <>
+                {/* Filter Area */}
+                <select
+                  value={internalArea}
+                  onChange={(e) => {
+                    setInternalArea(e.target.value);
+                    if (e.target.value !== 'ALL' && internalOutlet && getAreaForOutlet(internalOutlet) !== e.target.value) {
+                      setInternalOutlet('');
+                    }
+                  }}
+                  className="bg-slate-950 border border-amber-500/40 rounded-xl px-2.5 py-1.5 text-amber-300 font-black text-[10px] outline-none tracking-wider uppercase cursor-pointer"
+                >
+                  <option value="ALL">🌐 SEMUA AREA</option>
+                  <option value="JAKARTA">📍 JAKARTA</option>
+                  <option value="TANGGERANG">📍 TANGGERANG</option>
+                  <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+                </select>
 
-            {/* Filter Outlet */}
-            <select
-              value={internalOutlet}
-              onChange={(e) => setInternalOutlet(e.target.value)}
-              className="bg-slate-950 border border-indigo-500/40 rounded-xl px-2.5 py-1.5 text-white font-black text-[10px] outline-none tracking-wider uppercase cursor-pointer"
-            >
-              <option value="">-- SEMUA OUTLET --</option>
-              {OUTLETS.map(o => (
-                <option key={o} value={o}>{o}</option>
-              ))}
-            </select>
+                {/* Filter Outlet */}
+                <select
+                  value={internalOutlet}
+                  onChange={(e) => setInternalOutlet(e.target.value)}
+                  className="bg-slate-950 border border-indigo-500/40 rounded-xl px-2.5 py-1.5 text-white font-black text-[10px] outline-none tracking-wider uppercase cursor-pointer"
+                >
+                  <option value="">-- SEMUA OUTLET --</option>
+                  {OUTLETS.map(o => (
+                    <option key={o} value={o}>{o}</option>
+                  ))}
+                </select>
+              </>
+            )}
 
             {/* Day Type Filter for PER_TANGGAL mode */}
             {viewMode === 'PER_TANGGAL' && (
@@ -1020,7 +1043,7 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
               <tfoot className="sticky bottom-0 z-30 shadow-2xl bg-slate-950 border-t-2 border-emerald-500">
                 <tr className="bg-slate-950 text-white font-black text-[11px]">
                   <td colSpan={4} className="p-4 text-center font-black uppercase tracking-wider text-xs border-r border-slate-800 bg-slate-950">
-                    TOTAL REGIONAL MTD
+                    {lockedOutlet ? `TOTAL ${lockedOutlet} MTD` : 'TOTAL REGIONAL MTD'}
                   </td>
 
                   {/* Grand Lunch */}
@@ -1208,7 +1231,7 @@ export const RegionalDailyRevenueTable: React.FC<Props> = ({
                     rowSpan={3}
                     className="p-3 border-r-2 border-slate-700 font-black text-white text-center align-middle sticky left-0 z-40 bg-slate-950 min-w-[140px] uppercase tracking-wider text-xs"
                   >
-                    TOTAL REGIONAL
+                    {lockedOutlet ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL'}
                   </td>
                   <td className="p-2 border-r border-slate-700 font-black text-amber-400 sticky left-[140px] z-40 bg-slate-950 min-w-[80px] text-center text-[10px] uppercase">
                     LUNCH

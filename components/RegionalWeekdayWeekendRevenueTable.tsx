@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -33,11 +34,12 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = 'ALL',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [activeArea, setActiveArea] = useState<string>(selectedArea || 'ALL');
-  const [activeOutlet, setActiveOutlet] = useState<string>(selectedOutlet || 'ALL');
+  const [activeArea, setActiveArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  const [activeOutlet, setActiveOutlet] = useState<string>(lockedOutlet || selectedOutlet || 'ALL');
   const [searchTerm, setSearchTerm] = useState<string>('');
   const [viewSubTab, setViewSubTab] = useState<'WEEKLY_RECAP' | 'DAILY_DATA' | 'DAY_BREAKDOWN' | 'OUTLET_COMPARISON'>('WEEKLY_RECAP');
   const [expandedWeekNums, setExpandedWeekNums] = useState<number[]>([1, 2, 3, 4]);
@@ -47,12 +49,18 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
   const [expandedDayDetail, setExpandedDayDetail] = useState<number | null>(null);
 
   React.useEffect(() => {
-    setActiveArea(selectedArea || 'ALL');
-  }, [selectedArea]);
+    setActiveArea(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
+  }, [selectedArea, lockedOutlet]);
 
   React.useEffect(() => {
-    setActiveOutlet(selectedOutlet || 'ALL');
-  }, [selectedOutlet]);
+    setActiveOutlet(lockedOutlet || selectedOutlet || 'ALL');
+  }, [selectedOutlet, lockedOutlet]);
+
+  React.useEffect(() => {
+    if (lockedOutlet && viewSubTab === 'OUTLET_COMPARISON') {
+      setViewSubTab('WEEKLY_RECAP');
+    }
+  }, [lockedOutlet, viewSubTab]);
 
   const daysInMonth = useMemo(() => {
     return new Date(selectedYear, selectedMonth + 1, 0).getDate();
@@ -73,6 +81,7 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
 
   // Outlets filter
   const filteredOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     let list = activeOutletsList;
     if (activeArea !== 'ALL') {
       list = list.filter(o => getAreaForOutlet(o) === activeArea);
@@ -85,13 +94,14 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
       list = list.filter(o => o.toLowerCase().includes(q));
     }
     return list;
-  }, [activeArea, activeOutlet, searchTerm, activeOutletsList]);
+  }, [lockedOutlet, activeArea, activeOutlet, searchTerm, activeOutletsList]);
 
   const queryOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet];
     if (activeOutlet !== 'ALL') return [activeOutlet];
     if (activeArea !== 'ALL') return activeOutletsList.filter(o => getAreaForOutlet(o) === activeArea);
     return activeOutletsList;
-  }, [activeArea, activeOutlet, activeOutletsList]);
+  }, [lockedOutlet, activeArea, activeOutlet, activeOutletsList]);
 
   // Helper: Extract single outlet daily values
   const getOutletDailyVal = (oName: string, dateStr: string, d: number) => {
@@ -559,7 +569,7 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
   const handleCopyWhatsApp = () => {
     let msg = `*REKAPAN RATA-RATA REVENUE WEEKDAY (SENIN-JUMAT) VS WEEKEND (SABTU-MINGGU)*\n`;
     msg += `*Periode:* ${monthName} ${selectedYear}\n`;
-    msg += `*Area:* ${activeArea} | *Outlet:* ${activeOutlet}\n`;
+    msg += lockedOutlet ? `*Outlet:* ${lockedOutlet}\n` : `*Area:* ${activeArea} | *Outlet:* ${activeOutlet}\n`;
     msg += `------------------------------------\n\n`;
 
     msg += `*RINGKASAN TOTAL MTD:*\n`;
@@ -629,46 +639,52 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
 
         {/* FILTERS & SUB-TABS */}
         <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-4">
-          <div className="flex flex-wrap items-center gap-3">
-            {/* Filter Area */}
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Area:</span>
-              <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1">
-                {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
-                  <button
-                    key={area}
-                    type="button"
-                    onClick={() => setActiveArea(area)}
-                    className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition-all ${
-                      activeArea === area
-                        ? 'bg-indigo-500 text-white shadow-md'
-                        : 'text-slate-400 hover:text-white'
-                    }`}
-                  >
-                    {area === 'ALL' ? 'Semua Area' : area}
-                  </button>
-                ))}
+          {!lockedOutlet ? (
+            <div className="flex flex-wrap items-center gap-3">
+              {/* Filter Area */}
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Area:</span>
+                <div className="flex rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1">
+                  {['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'].map(area => (
+                    <button
+                      key={area}
+                      type="button"
+                      onClick={() => setActiveArea(area)}
+                      className={`px-3 py-1 rounded-lg text-[10px] font-black uppercase transition-all ${
+                        activeArea === area
+                          ? 'bg-indigo-500 text-white shadow-md'
+                          : 'text-slate-400 hover:text-white'
+                      }`}
+                    >
+                      {area === 'ALL' ? 'Semua Area' : area}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Filter Outlet */}
+              <div className="flex items-center gap-2">
+                <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Outlet:</span>
+                <select
+                  value={activeOutlet}
+                  onChange={(e) => {
+                    setActiveOutlet(e.target.value);
+                    onSelectOutlet?.(e.target.value);
+                  }}
+                  className="bg-slate-950 border border-white/10 text-white text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-indigo-500 cursor-pointer"
+                >
+                  <option value="ALL">Semua Outlet ({filteredOutlets.length})</option>
+                  {filteredOutlets.map(o => (
+                    <option key={o} value={o}>{o}</option>
+                  ))}
+                </select>
               </div>
             </div>
-
-            {/* Filter Outlet */}
-            <div className="flex items-center gap-2">
-              <span className="text-[10px] font-black uppercase tracking-wider text-slate-400">Outlet:</span>
-              <select
-                value={activeOutlet}
-                onChange={(e) => {
-                  setActiveOutlet(e.target.value);
-                  onSelectOutlet?.(e.target.value);
-                }}
-                className="bg-slate-950 border border-white/10 text-white text-xs font-bold rounded-xl px-3 py-1.5 outline-none focus:border-indigo-500 cursor-pointer"
-              >
-                <option value="ALL">Semua Outlet ({filteredOutlets.length})</option>
-                {filteredOutlets.map(o => (
-                  <option key={o} value={o}>{o}</option>
-                ))}
-              </select>
+          ) : (
+            <div className="inline-flex items-center gap-2 px-3 py-1.5 rounded-xl bg-indigo-500/10 border border-indigo-500/30 text-indigo-300 text-xs font-black uppercase self-start">
+              <i className="fas fa-store"></i> Outlet: {lockedOutlet}
             </div>
-          </div>
+          )}
 
           {/* Sub-Tabs Selector */}
           <div className="flex flex-wrap rounded-xl overflow-hidden border border-white/10 bg-slate-950 p-1 self-start md:self-auto gap-1">
@@ -708,18 +724,20 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
               <i className="fas fa-calendar-days text-[10px]"></i>
               Rata-Rata Per Hari (Sen-Min)
             </button>
-            <button
-              type="button"
-              onClick={() => setViewSubTab('OUTLET_COMPARISON')}
-              className={`px-3.5 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 cursor-pointer ${
-                viewSubTab === 'OUTLET_COMPARISON'
-                  ? 'bg-indigo-600 text-white shadow-md'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <i className="fas fa-store text-[10px]"></i>
-              Komparasi Outlet
-            </button>
+            {!lockedOutlet && (
+              <button
+                type="button"
+                onClick={() => setViewSubTab('OUTLET_COMPARISON')}
+                className={`px-3.5 py-1.5 rounded-lg text-[10px] font-black uppercase transition-all flex items-center gap-1.5 cursor-pointer ${
+                  viewSubTab === 'OUTLET_COMPARISON'
+                    ? 'bg-indigo-600 text-white shadow-md'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fas fa-store text-[10px]"></i>
+                Komparasi Outlet
+              </button>
+            )}
           </div>
         </div>
 
@@ -1203,7 +1221,7 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
                         TOTAL &amp; RATA-RATA MTD ({monthName} {selectedYear})
                       </span>
                       <span className="text-[9px] text-slate-400 font-mono font-normal">
-                        {activeArea === 'ALL' ? 'Seluruh Regional' : activeArea}
+                        {lockedOutlet ? lockedOutlet : (activeArea === 'ALL' ? 'Seluruh Regional' : activeArea)}
                       </span>
                     </div>
                   </td>
@@ -1694,7 +1712,7 @@ export const RegionalWeekdayWeekendRevenueTable: React.FC<Props> = ({
       )}
 
       {/* 3. TABLE: KOMPARASI OUTLET */}
-      {viewSubTab === 'OUTLET_COMPARISON' && (
+      {!lockedOutlet && viewSubTab === 'OUTLET_COMPARISON' && (
         <div className="bg-slate-900/90 border border-white/10 rounded-3xl overflow-hidden shadow-2xl">
           <div className="p-5 border-b border-white/10 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
             <div>

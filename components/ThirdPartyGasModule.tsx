@@ -8,6 +8,7 @@ interface Props {
   data: AppState;
   filters: { month: string; startDate?: string; endDate?: string; outlet?: string; year?: string };
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onUpdate?: (path: keyof AppState, newValue: any) => void;
   showToast?: (message: string, type?: 'success' | 'error') => void;
   allMonthlyData?: Record<string, any>;
@@ -24,12 +25,16 @@ const MONTH_NAMES = [
 export const ThirdPartyGasModule: React.FC<Props> = ({
   data,
   filters,
-  selectedOutlet = '',
+  selectedOutlet: propSelectedOutlet = '',
+  lockedOutlet,
   onUpdate,
   showToast,
   allMonthlyData,
   isRegionalView = false,
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
+  const selectedOutlet = lockedOutlet || propSelectedOutlet;
+
   const getInitialYear = () => {
     if (filters?.startDate) return parseInt(filters.startDate.substring(0, 4), 10);
     if (filters?.year) return parseInt(filters.year, 10);
@@ -47,26 +52,33 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
 
   // Outlet handling: In outlet dashboard, STRICTLY lock to this outlet
-  const defaultOutlet = isRegionalView 
-    ? (selectedOutlet || 'ALL')
-    : (selectedOutlet || filters?.outlet || data?.outlet || 'SH THE BARN');
+  const defaultOutlet = isOutletLocked
+    ? (lockedOutlet as string)
+    : isRegionalView 
+      ? (selectedOutlet || 'ALL')
+      : (selectedOutlet || filters?.outlet || data?.outlet || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
 
   useEffect(() => {
-    if (selectedOutlet) {
+    if (lockedOutlet) {
+      setActiveOutlet(lockedOutlet);
+    } else if (selectedOutlet) {
       setActiveOutlet(selectedOutlet);
     }
-  }, [selectedOutlet]);
+  }, [lockedOutlet, selectedOutlet]);
 
   // Target outlets list:
-  // IF NOT regional view (i.e. every outlet dashboard), targetOutlets MUST STRICTLY contain ONLY this outlet!
+  // IF NOT regional view (or outlet-locked), targetOutlets MUST STRICTLY contain ONLY this outlet!
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet as Outlet];
+    }
     if (!isRegionalView) {
       return [activeOutlet as Outlet];
     }
     return (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet];
-  }, [isRegionalView, activeOutlet]);
+  }, [lockedOutlet, isRegionalView, activeOutlet]);
 
   // State resolver for each outlet and month
   const getOutletMonthState = (outletName: string, mIdx = selectedMonth, yNum = selectedYear): AppState => {
@@ -429,21 +441,21 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
             <div>
               <h2 className="text-xl md:text-2xl font-black text-white uppercase tracking-tight flex items-center gap-2 flex-wrap">
                 Third Party & Gas
-                {isRegionalView ? (
+                {isRegionalView && !isOutletLocked ? (
                   <span className="px-2.5 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 text-[10px] font-black uppercase tracking-wider border border-cyan-500/30">
                     Regional View
                   </span>
                 ) : (
                   <span className="px-2.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 text-[10px] font-black uppercase tracking-wider border border-amber-500/30 flex items-center gap-1.5">
                     <i className="fas fa-store text-[9px]"></i>
-                    Outlet: {activeOutlet}
+                    Outlet: {lockedOutlet || activeOutlet}
                   </span>
                 )}
               </h2>
               <p className="text-xs text-slate-400">
-                {isRegionalView 
+                {isRegionalView && !isOutletLocked
                   ? 'Konsolidasi Regional Rekapan Harian Belanja Third Party dan Gas LPG Operasional'
-                  : `Penginputan & Rekapan Belanja Third Party dan Gas LPG - Khusus Outlet ${activeOutlet}`}
+                  : `Penginputan & Rekapan Belanja Third Party dan Gas LPG - Khusus Outlet ${lockedOutlet || activeOutlet}`}
               </p>
             </div>
           </div>
@@ -451,7 +463,7 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
 
         {/* Month, Year & Outlet pickers */}
         <div className="flex flex-wrap items-center gap-3">
-          {isRegionalView && (
+          {isRegionalView && !isOutletLocked && (
             <select
               value={activeOutlet}
               onChange={(e) => setActiveOutlet(e.target.value)}
@@ -576,17 +588,17 @@ export const ThirdPartyGasModule: React.FC<Props> = ({
       {/* VIEW 1: FULL TANGGAL RECAP TABLE (Prominent, Always accessible) */}
       {activeTab === 'FULL_TABLE' && (
         <BelanjaFullTanggalRecapTable
-          title={isRegionalView ? "Tabel Rekap Harian Third Party & Gas (Regional)" : `Tabel Rekap Harian Third Party & Gas - ${activeOutlet}`}
-          subtitle={isRegionalView 
+          title={isRegionalView && !isOutletLocked ? "Tabel Rekap Harian Third Party & Gas (Regional)" : `Tabel Rekap Harian Third Party & Gas - ${lockedOutlet || activeOutlet}`}
+          subtitle={isRegionalView && !isOutletLocked
             ? `Konsolidasi seluruh outlet tanggal 1 sampai akhir bulan (${MONTH_NAMES[selectedMonth]} ${selectedYear})`
-            : `Rekapan penyerapan harian khusus ${activeOutlet} tanggal 1 sampai akhir bulan (${MONTH_NAMES[selectedMonth]} ${selectedYear})`
+            : `Rekapan penyerapan harian khusus ${lockedOutlet || activeOutlet} tanggal 1 sampai akhir bulan (${MONTH_NAMES[selectedMonth]} ${selectedYear})`
           }
           icon="fa-gas-pump"
           themeColor="amber"
           selectedMonth={selectedMonth}
           selectedYear={selectedYear}
-          selectedOutlet={activeOutlet}
-          isRegionalView={isRegionalView}
+          selectedOutlet={lockedOutlet || activeOutlet}
+          isRegionalView={isRegionalView && !isOutletLocked}
           monthlyStates={monthlyStates}
           columns={recapColumns}
           getDetailItemsForDay={getDetailItemsForDay}

@@ -233,6 +233,7 @@ interface Props {
   selectedMonth: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -244,9 +245,11 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
   selectedMonth,
   selectedArea,
   selectedOutlet,
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const effectiveOutlet = lockedOutlet || selectedOutlet;
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedAreaFilter, setSelectedAreaFilter] = useState<string>(selectedArea || 'ALL');
   const [columnSection, setColumnSection] = useState<'ALL' | 'REV_FOOD' | 'OPEX' | 'CHEM_MKT' | 'OVERTIME' | 'MANPOWER' | 'QA_3MONTH' | 'ENERGY_LEDGER' | 'OT_GSI_CPA'>('ALL');
@@ -259,13 +262,14 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
   // Filtered items
   const filteredItems = useMemo(() => {
     return items.filter(it => {
-      if (selectedOutlet && selectedOutlet !== 'ALL' && it.outlet !== selectedOutlet) return false;
+      if (effectiveOutlet && effectiveOutlet !== 'ALL' && it.outlet !== effectiveOutlet) return false;
+      if (lockedOutlet) return true;
       const matchSearch = !searchQuery || it.outlet.toLowerCase().includes(searchQuery.toLowerCase()) ||
                           it.area.toLowerCase().includes(searchQuery.toLowerCase());
       const matchArea = selectedAreaFilter === 'ALL' || it.area.toUpperCase() === selectedAreaFilter.toUpperCase();
       return matchSearch && matchArea;
     });
-  }, [items, searchQuery, selectedAreaFilter, selectedOutlet]);
+  }, [items, searchQuery, selectedAreaFilter, effectiveOutlet, lockedOutlet]);
 
   // Group items by Area
   const groupedItems = useMemo(() => {
@@ -801,7 +805,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
           </div>
           <div>
             <h3 className="text-lg font-black text-white uppercase tracking-tight flex items-center gap-2">
-              Summary Report Regional
+              {lockedOutlet ? `Summary Report (${lockedOutlet})` : 'Summary Report Regional'}
               <span className="text-xs bg-indigo-500/20 text-indigo-300 font-mono font-bold px-2 py-0.5 rounded-full border border-indigo-500/30">
                 {monthName} {selectedYear}
               </span>
@@ -872,30 +876,34 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
             </button>
           </div>
 
-          {/* Area Filter Tabs */}
-          <div className="flex items-center bg-slate-950/60 p-1 rounded-xl border border-white/5 text-[10px] font-bold">
-            {(['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(a => (
-              <button
-                key={a}
-                onClick={() => setSelectedAreaFilter(a)}
-                className={`px-2.5 py-1.5 rounded-lg transition-all uppercase ${selectedAreaFilter === a ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'}`}
-              >
-                {a === 'ALL' ? 'Semua Area' : a}
-              </button>
-            ))}
-          </div>
+          {!lockedOutlet && (
+            <>
+              {/* Area Filter Tabs */}
+              <div className="flex items-center bg-slate-950/60 p-1 rounded-xl border border-white/5 text-[10px] font-bold">
+                {(['ALL', 'JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'] as const).map(a => (
+                  <button
+                    key={a}
+                    onClick={() => setSelectedAreaFilter(a)}
+                    className={`px-2.5 py-1.5 rounded-lg transition-all uppercase ${selectedAreaFilter === a ? 'bg-purple-600 text-white' : 'text-slate-400 hover:text-white'}`}
+                  >
+                    {a === 'ALL' ? 'Semua Area' : a}
+                  </button>
+                ))}
+              </div>
 
-          {/* Search Input */}
-          <div className="relative flex-1 sm:w-44">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              placeholder="Cari outlet..."
-              value={searchQuery}
-              onChange={e => setSearchQuery(e.target.value)}
-              className="w-full bg-slate-950/80 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
-            />
-          </div>
+              {/* Search Input */}
+              <div className="relative flex-1 sm:w-44">
+                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  placeholder="Cari outlet..."
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  className="w-full bg-slate-950/80 border border-white/10 rounded-xl pl-8 pr-3 py-1.5 text-xs text-white focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                />
+              </div>
+            </>
+          )}
 
           {/* WhatsApp Button */}
           <button
@@ -1194,8 +1202,8 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
                     {areaRows.map((it, idx) => (
                       <tr
                         key={it.outlet}
-                        onClick={() => onSelectOutlet && onSelectOutlet(it.outlet)}
-                        className="hover:bg-indigo-600/10 cursor-pointer transition-colors group"
+                        onClick={() => !lockedOutlet && onSelectOutlet && onSelectOutlet(it.outlet)}
+                        className={`hover:bg-indigo-600/10 transition-colors group ${lockedOutlet ? '' : 'cursor-pointer'}`}
                       >
                         {/* No */}
                         <td className="p-2.5 text-center font-mono text-slate-400 border-r border-white/5 sticky left-0 z-20 bg-slate-900 group-hover:bg-slate-800">
@@ -1206,7 +1214,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
                         <td className="p-2.5 font-bold text-white border-r border-white/10 sticky left-[45px] z-20 bg-slate-900 group-hover:bg-slate-800">
                           <div className="flex items-center justify-between">
                             <span>{it.outlet}</span>
-                            <i className="fas fa-chevron-right text-[9px] text-slate-600 group-hover:text-indigo-400 transition-colors"></i>
+                            {!lockedOutlet && <i className="fas fa-chevron-right text-[9px] text-slate-600 group-hover:text-indigo-400 transition-colors"></i>}
                           </div>
                         </td>
 
@@ -1577,7 +1585,7 @@ export const RegionalSummaryReportRecapTable: React.FC<Props> = ({
             <tfoot className="sticky bottom-0 z-30 bg-slate-950 font-black text-xs border-t-2 border-indigo-500 text-white shadow-2xl">
               <tr>
                 <td colSpan={2} className="p-3 text-center uppercase tracking-widest text-indigo-300 border-r border-white/10 sticky left-0 z-40 bg-slate-950">
-                  TOTAL REGIONAL ({filteredItems.length} OUTLET)
+                  {lockedOutlet ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredItems.length} OUTLET)`}
                 </td>
 
                 {/* Revenue Grand Total */}

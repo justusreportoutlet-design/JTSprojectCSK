@@ -26,6 +26,7 @@ interface Props {
   data: AppState;
   allMonthlyData?: Record<string, AppState> | Record<string, Record<string, AppState>> | any;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   isRegionalView?: boolean;
   filters?: {
     month?: string;
@@ -53,6 +54,7 @@ export const EnergyCostModule: React.FC<Props> = ({
   data,
   allMonthlyData,
   selectedOutlet: propSelectedOutlet,
+  lockedOutlet,
   isRegionalView = false,
   filters,
   onUpdate,
@@ -65,21 +67,31 @@ export const EnergyCostModule: React.FC<Props> = ({
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
 
-  const defaultOutlet = isRegionalView 
-    ? (propSelectedOutlet || 'ALL')
-    : (propSelectedOutlet || 'SH THE BARN');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const effectiveSelectedOutlet = lockedOutlet || propSelectedOutlet;
+
+  const defaultOutlet = isOutletLocked
+    ? (lockedOutlet as string)
+    : isRegionalView 
+      ? (effectiveSelectedOutlet || 'ALL')
+      : (effectiveSelectedOutlet || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
   const [activeTab, setActiveTab] = useState<'INPUT_HARIAN' | 'MATRIX_BULANAN' | 'OUTLET_COMPARISON'>('INPUT_HARIAN');
   const [selectedDate, setSelectedDate] = useState<string>(() => toLocalDateStr(new Date()));
 
   React.useEffect(() => {
-    if (!isRegionalView && propSelectedOutlet) {
-      setActiveOutlet(propSelectedOutlet);
+    if (lockedOutlet) {
+      setActiveOutlet(lockedOutlet);
+      if (activeTab === 'OUTLET_COMPARISON') {
+        setActiveTab('INPUT_HARIAN');
+      }
+    } else if (!isRegionalView && effectiveSelectedOutlet) {
+      setActiveOutlet(effectiveSelectedOutlet);
     } else if (isRegionalView) {
-      setActiveOutlet(propSelectedOutlet || 'ALL');
+      setActiveOutlet(effectiveSelectedOutlet || 'ALL');
     }
-  }, [propSelectedOutlet, isRegionalView]);
+  }, [lockedOutlet, effectiveSelectedOutlet, isRegionalView, activeTab]);
 
   const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
@@ -135,7 +147,11 @@ export const EnergyCostModule: React.FC<Props> = ({
       stats[m] = { totalSpend: 0, totalKwh: 0, daysCount: 0 };
     }
 
-    const targetOutlet = (!isRegionalView && propSelectedOutlet) ? propSelectedOutlet : (activeOutlet === 'ALL' ? (propSelectedOutlet || 'SH THE BARN') : activeOutlet);
+    const targetOutlet = lockedOutlet
+      ? lockedOutlet
+      : (!isRegionalView && effectiveSelectedOutlet)
+        ? effectiveSelectedOutlet
+        : (activeOutlet === 'ALL' ? (effectiveSelectedOutlet || 'SH THE BARN') : activeOutlet);
 
     for (let m = 0; m < 12; m++) {
       const st = resolveOutletState(targetOutlet, m, selectedYear);
@@ -369,7 +385,7 @@ export const EnergyCostModule: React.FC<Props> = ({
 
   // Compile monthly breakdown data for all days 1..daysInMonth
   const monthlyData = useMemo(() => {
-    const targetOutlets = activeOutlet === 'ALL' ? OUTLETS : [activeOutlet];
+    const targetOutlets = lockedOutlet ? [lockedOutlet] : (activeOutlet === 'ALL' ? OUTLETS : [activeOutlet]);
     const dailyRows: Array<{
       date: string;
       day: number;
@@ -485,7 +501,8 @@ export const EnergyCostModule: React.FC<Props> = ({
 
   // Outlet comparison data for selected month
   const outletComparisonData = useMemo(() => {
-    return OUTLETS.map(outlet => {
+    const outletsToCompare = lockedOutlet ? [lockedOutlet] : OUTLETS;
+    return outletsToCompare.map(outlet => {
       const state = resolveOutletState(outlet, selectedMonth, selectedYear);
       let elec = 0, water = 0, gas = 0;
       let elecKwh = 0, waterM3 = 0, gasM3 = 0;
@@ -649,7 +666,7 @@ export const EnergyCostModule: React.FC<Props> = ({
         {/* FILTERS & CONTROLS */}
         <div className="flex flex-wrap items-center gap-3">
           {/* Outlet Selector / Badge */}
-          {isRegionalView ? (
+          {isRegionalView && !isOutletLocked ? (
             <div className="flex items-center gap-2 bg-slate-900/90 p-1.5 rounded-2xl border border-white/10 shadow-lg">
               <span className="text-[9px] font-black uppercase text-slate-400 pl-2">Outlet:</span>
               <select
@@ -668,7 +685,7 @@ export const EnergyCostModule: React.FC<Props> = ({
               <i className="fas fa-store text-amber-400 text-xs"></i>
               <div>
                 <span className="text-[9px] font-black text-slate-400 block uppercase tracking-wider leading-none">Outlet Terpilih</span>
-                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{propSelectedOutlet || activeOutlet}</span>
+                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{lockedOutlet || propSelectedOutlet || activeOutlet}</span>
               </div>
             </div>
           )}
@@ -782,16 +799,18 @@ export const EnergyCostModule: React.FC<Props> = ({
             >
               <i className="fas fa-table"></i> Matrix Rekapan Bulanan
             </button>
-            <button
-              onClick={() => setActiveTab('OUTLET_COMPARISON')}
-              className={`px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
-                activeTab === 'OUTLET_COMPARISON'
-                  ? 'bg-amber-500 text-slate-950 shadow-lg'
-                  : 'text-slate-400 hover:text-white'
-              }`}
-            >
-              <i className="fas fa-chart-pie"></i> Komparasi Outlet & Benchmark
-            </button>
+            {!isOutletLocked && (
+              <button
+                onClick={() => setActiveTab('OUTLET_COMPARISON')}
+                className={`px-5 py-2.5 rounded-xl font-black text-xs uppercase tracking-wider transition-all flex items-center gap-2 cursor-pointer ${
+                  activeTab === 'OUTLET_COMPARISON'
+                    ? 'bg-amber-500 text-slate-950 shadow-lg'
+                    : 'text-slate-400 hover:text-white'
+                }`}
+              >
+                <i className="fas fa-chart-pie"></i> Komparasi Outlet & Benchmark
+              </button>
+            )}
           </div>
 
       {/* TAB 1: INPUT & MONITORING HARIAN */}

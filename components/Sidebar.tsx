@@ -10,7 +10,7 @@ interface Props {
 const Sidebar: React.FC<Props> = ({ active, onSelect, isAdmin }) => {
   const rootMenuItems = [
     { type: ModuleType.DASHBOARD, label: 'KEMBALI KE BERANDA', icon: 'fa-home', color: 'text-indigo-400' },
-    { type: ModuleType.PROJECT_REPORT, label: 'CSK PROJECT REPORT', icon: 'fa-clipboard-list', color: 'text-purple-400' },
+    { type: ModuleType.REGIONAL_REPORT, label: 'HALAMAN REGIONAL', icon: 'fa-globe-asia', color: 'text-purple-400' },
   ];
 
   const outletMenuItems = [

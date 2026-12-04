@@ -21,6 +21,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -62,9 +63,11 @@ export const RegionalQARecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
   // Period settings
   const [qaYear, setQaYear] = useState<number>(selectedYear);
   const [qaQuarter, setQaQuarter] = useState<QuarterType>(() => {
@@ -74,15 +77,15 @@ export const RegionalQARecapTable: React.FC<Props> = ({
     return 'Q4';
   });
 
-  const [activeAreaFilter, setActiveAreaFilter] = useState<string>(selectedArea || 'ALL');
+  const [activeAreaFilter, setActiveAreaFilter] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [activeDivView, setActiveDivView] = useState<'ALL' | 'BAR' | 'KITCHEN' | 'SERVICE'>('ALL');
   const [selectedOutletForAuditModal, setSelectedOutletForAuditModal] = useState<OutletQuarterlyQARow | null>(null);
 
   // Sync if props change
   React.useEffect(() => {
-    if (selectedArea) setActiveAreaFilter(selectedArea);
-  }, [selectedArea]);
+    if (!lockedOutlet && selectedArea) setActiveAreaFilter(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   // Determine the 3 month indices
   const quarterMonthIndices = useMemo(() => {
@@ -108,6 +111,9 @@ export const RegionalQARecapTable: React.FC<Props> = ({
 
   // Target outlets list
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet];
+    }
     const activeNames = getActiveOutletNames();
     const activeAreas = getActiveRegionalAreas(activeNames);
     let list = [...activeNames];
@@ -117,7 +123,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
       list = activeAreas[activeAreaFilter];
     }
     return list;
-  }, [selectedOutlet, activeAreaFilter]);
+  }, [selectedOutlet, activeAreaFilter, lockedOutlet]);
 
   // Compute QA data for every outlet
   const outletQARecords = useMemo<OutletQuarterlyQARow[]>(() => {
@@ -143,7 +149,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         }
 
         // 2. If this is the active outlet in globalData
-        if (globalData && (globalData.outlet === outletName || !selectedOutlet)) {
+        if (globalData && (globalData.outlet === outletName || (!selectedOutlet && !lockedOutlet))) {
           if (globalData.dailyQA) {
             Object.entries(globalData.dailyQA).forEach(([d, q]) => {
               if (d.startsWith(monthPrefix) && q) auditsMap[d] = q as QAData;
@@ -244,10 +250,13 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         totalAuditsCount
       };
     });
-  }, [targetOutlets, allOutletsData, globalData, quarterMonthIndices, qaYear, selectedOutlet]);
+  }, [targetOutlets, allOutletsData, globalData, quarterMonthIndices, qaYear, selectedOutlet, lockedOutlet]);
 
   // Group outlets by area
   const areaGroups = useMemo(() => {
+    if (lockedOutlet) {
+      return [{ areaName: getAreaForOutlet(lockedOutlet) || 'JAKARTA', rows: outletQARecords }];
+    }
     const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
     if (activeAreaFilter !== 'ALL' && REGIONAL_AREAS[activeAreaFilter]) {
       return [{ areaName: activeAreaFilter, rows: outletQARecords.filter(r => r.area === activeAreaFilter) }];
@@ -256,7 +265,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
       areaName: a,
       rows: outletQARecords.filter(r => r.area === a)
     })).filter(g => g.rows.length > 0);
-  }, [outletQARecords, activeAreaFilter]);
+  }, [outletQARecords, activeAreaFilter, lockedOutlet]);
 
   // Overall Regional Summary KPI
   const regionalSummary = useMemo(() => {
@@ -294,7 +303,9 @@ export const RegionalQARecapTable: React.FC<Props> = ({
     // Title
     ws.mergeCells('A1:P1');
     const titleCell = ws.getCell('A1');
-    titleCell.value = `REPORT QUALITY ASSURANCE 3 BULAN - REGIONAL RESTORAN`;
+    titleCell.value = isOutletLocked
+      ? `REPORT QUALITY ASSURANCE 3 BULAN - ${lockedOutlet}`
+      : `REPORT QUALITY ASSURANCE 3 BULAN - REGIONAL RESTORAN`;
     titleCell.font = { name: 'Arial', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
     titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E1B4B' } };
     titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -380,7 +391,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
 
     // Grand Total
     const gtRow = ws.addRow([
-      '', 'GRAND TOTAL REGIONAL', '',
+      '', isOutletLocked ? `TOTAL ${lockedOutlet}` : 'GRAND TOTAL REGIONAL', '',
       '', '', '', '',
       '', '', '', '',
       '', '', '', '',
@@ -402,14 +413,16 @@ export const RegionalQARecapTable: React.FC<Props> = ({
 
   // WhatsApp share handler
   const handleCopyWhatsApp = () => {
-    let text = `*📊 REPORT QUALITY ASSURANCE 3 BULAN REGIONAL*\n`;
+    let text = isOutletLocked
+      ? `*📊 REPORT QUALITY ASSURANCE 3 BULAN — ${lockedOutlet}*\n`
+      : `*📊 REPORT QUALITY ASSURANCE 3 BULAN REGIONAL*\n`;
     text += `*Periode:* ${quarterLabel}\n`;
     text += `*Standar Passing Score:* \n`;
     text += `• EXCELLENT (91.00% - 100%)\n`;
     text += `• SATISFACTORY (85.00% - 90.00%)\n`;
     text += `• TO IMPROVE (45.00% - 84.00%)\n\n`;
 
-    text += `*🏆 RATA-RATA REGIONAL:* *${regionalSummary.finalRegionalPoint}%* [${regionalSummary.regionalTier.label}]\n`;
+    text += `${isOutletLocked ? `*🏆 RATA-RATA ${lockedOutlet}:*` : `*🏆 RATA-RATA REGIONAL:*`} *${regionalSummary.finalRegionalPoint}%* [${regionalSummary.regionalTier.label}]\n`;
     text += `• Rata-rata Bar: *${regionalSummary.avgBar}%*\n`;
     text += `• Rata-rata Kitchen: *${regionalSummary.avgKitchen}%*\n`;
     text += `• Rata-rata Service: *${regionalSummary.avgService}%*\n\n`;
@@ -438,7 +451,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
               <span className="text-xs text-slate-400 font-bold">Triwulan / Per 3 Bulan</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-white uppercase italic tracking-tight">
-              Tabel Report Quality Assurance (3 Bulan) & Passing Score
+              {isOutletLocked ? `Tabel Report Quality Assurance (3 Bulan) — ${lockedOutlet}` : 'Tabel Report Quality Assurance (3 Bulan) & Passing Score'}
             </h2>
             <p className="text-xs text-slate-400">
               Evaluasi persentase audit 3 divisi (Bar, Kitchen, Service) selama periode 3 bulan beserta hasil akhir point rata-rata achievement.
@@ -464,7 +477,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         </div>
 
         {/* CONTROLS ROW */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3 pt-3 border-t border-white/10">
+        <div className={`grid grid-cols-1 ${isOutletLocked ? 'sm:grid-cols-2' : 'sm:grid-cols-2 md:grid-cols-4'} gap-3 pt-3 border-t border-white/10`}>
           <div>
             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
               Pilihan Kuartal / Periode 3 Bulan:
@@ -501,37 +514,41 @@ export const RegionalQARecapTable: React.FC<Props> = ({
             </select>
           </div>
 
-          <div>
-            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
-              Filter Area:
-            </label>
-            <select
-              value={activeAreaFilter}
-              onChange={e => setActiveAreaFilter(e.target.value)}
-              className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-amber-500"
-            >
-              <option value="ALL">🌐 SEMUA AREA</option>
-              <option value="JAKARTA">📍 JAKARTA</option>
-              <option value="TANGGERANG">📍 TANGGERANG</option>
-              <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
-            </select>
-          </div>
+          {!isOutletLocked && (
+            <>
+              <div>
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
+                  Filter Area:
+                </label>
+                <select
+                  value={activeAreaFilter}
+                  onChange={e => setActiveAreaFilter(e.target.value)}
+                  className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-amber-500"
+                >
+                  <option value="ALL">🌐 SEMUA AREA</option>
+                  <option value="JAKARTA">📍 JAKARTA</option>
+                  <option value="TANGGERANG">📍 TANGGERANG</option>
+                  <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+                </select>
+              </div>
 
-          <div>
-            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
-              Cari Outlet:
-            </label>
-            <div className="relative">
-              <i className="fas fa-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Cari nama outlet..."
-                className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-amber-500"
-              />
-            </div>
-          </div>
+              <div>
+                <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
+                  Cari Outlet:
+                </label>
+                <div className="relative">
+                  <i className="fas fa-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={e => setSearchQuery(e.target.value)}
+                    placeholder="Cari nama outlet..."
+                    className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+            </>
+          )}
         </div>
 
         {/* STANDAR PASSING SCORE BADGES BAR */}
@@ -565,7 +582,7 @@ export const RegionalQARecapTable: React.FC<Props> = ({
         {/* GRAND POINT REGIONAL */}
         <div className="bg-gradient-to-br from-indigo-950/50 via-slate-900 to-slate-950 p-5 rounded-3xl border border-indigo-500/30 shadow-xl relative overflow-hidden">
           <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-            <span>Rata-Rata Regional 3 Bulan</span>
+            <span>{isOutletLocked ? `Rata-Rata ${lockedOutlet} 3 Bulan` : 'Rata-Rata Regional 3 Bulan'}</span>
             <i className="fas fa-trophy text-amber-400"></i>
           </div>
           <div className="text-3xl font-black text-white mt-2">
@@ -962,10 +979,10 @@ export const RegionalQARecapTable: React.FC<Props> = ({
               {/* GRAND TOTAL REGIONAL ROW */}
               <tr className="bg-gradient-to-r from-amber-950/80 via-slate-900 to-amber-950/80 text-white font-black text-xs border-t-2 border-amber-500">
                 <td colSpan={3} className="py-3.5 px-4 uppercase tracking-widest text-amber-300 flex items-center gap-2">
-                  🏆 GRAND TOTAL REGIONAL (SELURUH OUTLET)
+                  {isOutletLocked ? `🏆 TOTAL ${lockedOutlet}` : '🏆 GRAND TOTAL REGIONAL (SELURUH OUTLET)'}
                 </td>
                 <td colSpan={activeDivView === 'ALL' ? 12 : 6} className="text-center text-slate-400 text-xs">
-                  Rata-rata Gabungan 3 Divisi Se-Regional ({quarterLabel})
+                  {isOutletLocked ? `Rata-rata Gabungan 3 Divisi (${quarterLabel})` : `Rata-rata Gabungan 3 Divisi Se-Regional (${quarterLabel})`}
                 </td>
                 {activeDivView === 'ALL' ? (
                   <>

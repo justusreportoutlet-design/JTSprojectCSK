@@ -24,6 +24,7 @@ interface Props {
   data: AppState;
   allMonthlyData?: Record<string, AppState> | Record<string, Record<string, AppState>> | any;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   isRegionalView?: boolean;
   onUpdate?: (updater: (prev: AppState) => AppState) => void;
   filters?: {
@@ -73,7 +74,8 @@ const toLocalDateStr = (d: Date) => {
 export const GuestSatisfactionModule: React.FC<Props> = ({
   data,
   allMonthlyData,
-  selectedOutlet: propSelectedOutlet,
+  selectedOutlet: rawPropSelectedOutlet,
+  lockedOutlet,
   isRegionalView = false,
   onUpdate,
   filters,
@@ -86,9 +88,14 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
   const [selectedMonth, setSelectedMonth] = useState<number>(currentMonthIdx);
   const [selectedYear, setSelectedYear] = useState<number>(currentYear);
 
-  const defaultOutlet = isRegionalView 
-    ? (propSelectedOutlet || 'ALL')
-    : (propSelectedOutlet || 'SH THE BARN');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const propSelectedOutlet = lockedOutlet || rawPropSelectedOutlet;
+
+  const defaultOutlet = isOutletLocked
+    ? (lockedOutlet as string)
+    : isRegionalView 
+      ? (propSelectedOutlet || 'ALL')
+      : (propSelectedOutlet || 'SH THE BARN');
 
   const [activeOutlet, setActiveOutlet] = useState<string>(defaultOutlet);
   const [moduleTab, setModuleTab] = useState<'REGIONAL_MATRIX' | 'INPUT' | 'MATRIX'>(
@@ -116,12 +123,17 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
   const [inputShift, setInputShift] = useState<'LUNCH' | 'CLOSING'>('LUNCH');
 
   React.useEffect(() => {
-    if (!isRegionalView && propSelectedOutlet) {
+    if (lockedOutlet) {
+      setActiveOutlet(lockedOutlet);
+      if (matrixViewMode === 'OUTLET_PIVOT') {
+        setMatrixViewMode('ITEM_LIST');
+      }
+    } else if (!isRegionalView && propSelectedOutlet) {
       setActiveOutlet(propSelectedOutlet);
     } else if (isRegionalView) {
       setActiveOutlet(propSelectedOutlet || 'ALL');
     }
-  }, [propSelectedOutlet, isRegionalView]);
+  }, [lockedOutlet, propSelectedOutlet, isRegionalView, matrixViewMode]);
 
   const monthPrefix = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
@@ -160,7 +172,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
     }
     
     const targetStates: AppState[] = [];
-    if (activeOutlet === 'ALL' || isRegionalView) {
+    if (!isOutletLocked && (activeOutlet === 'ALL' || isRegionalView)) {
       if (allMonthlyData) {
         Object.keys(allMonthlyData).forEach(outKey => {
           const outData = allMonthlyData[outKey];
@@ -428,10 +440,11 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
   };
 
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) return [lockedOutlet as Outlet];
     return isRegionalView
       ? (activeOutlet === 'ALL' || !activeOutlet ? OUTLETS : [activeOutlet as Outlet])
       : [activeOutlet as Outlet];
-  }, [isRegionalView, activeOutlet]);
+  }, [lockedOutlet, isRegionalView, activeOutlet]);
 
   // Aggregate Guest Satisfaction Matrix Data
   const {
@@ -459,7 +472,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
       dailyItemsMap[dateStr] = [];
     }
 
-    OUTLETS.forEach(o => {
+    (lockedOutlet ? [lockedOutlet] : OUTLETS).forEach(o => {
       outletDistMap[o] = 0;
     });
 
@@ -730,7 +743,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
       matrixSheet.addRow([`Periode: ${monthName} ${selectedYear}`]);
       matrixSheet.addRow([]);
 
-      const pivotCols = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet];
+      const pivotCols = lockedOutlet ? [lockedOutlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet]);
       matrixSheet.addRow(['No', 'Nama Item Treatment', 'Total Qty', 'Rata-rata Nilai (Rp)', 'Min Nilai (Rp)', 'Max Nilai (Rp)', 'Total Biaya (Rp)', '% Share', ...pivotCols.map(o => `Biaya ${o}`)]);
 
       filteredMatrixItems.forEach((it, idx) => {
@@ -800,12 +813,12 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
 
         {/* Actions & Selectors */}
         <div className="flex flex-wrap items-center gap-3">
-          {!isRegionalView && (
+          {(!isRegionalView || isOutletLocked) && (
             <div className="flex items-center gap-2.5 px-4 py-2 rounded-2xl bg-emerald-500/10 border border-emerald-500/30 text-emerald-300 shadow-sm">
               <i className="fas fa-store text-emerald-400 text-xs"></i>
               <div>
                 <span className="text-[9px] font-black text-slate-400 block uppercase tracking-wider leading-none">Outlet</span>
-                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{activeOutlet}</span>
+                <span className="text-xs font-black text-white uppercase tracking-tight leading-none mt-1 block">{lockedOutlet || activeOutlet}</span>
               </div>
             </div>
           )}
@@ -851,7 +864,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
       </div>
 
       {/* REGIONAL OUTLET FILTER PILLS */}
-      {isRegionalView && (
+      {isRegionalView && !isOutletLocked && (
         <div className="flex flex-wrap gap-2 bg-slate-900/40 p-2.5 rounded-2xl border border-white/5 no-print">
           <button
             onClick={() => setActiveOutlet('ALL')}
@@ -923,7 +936,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
 
           {moduleTab === 'REGIONAL_MATRIX' && (
             <RegionalMatrixReportTable
-              title="Laporan Rekapitulasi Guest Satisfaction Regional"
+              title={isOutletLocked ? `Laporan Rekapitulasi Guest Satisfaction — ${lockedOutlet}` : "Laporan Rekapitulasi Guest Satisfaction Regional"}
               description="Laporan konsolidasi Treatment & Guest Satisfaction: Matriks Tanggal Harian (1-31), Weekly (W1-W5), Bulanan (Jan-Des), YTD Kumulatif, dan Compare Last Week"
               moduleName="Guest Satisfaction"
               valueUnit="RP"
@@ -931,8 +944,9 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
               selectedMonth={selectedMonth}
               selectedYear={selectedYear}
               selectedArea="ALL"
-              selectedOutlet={activeOutlet}
-              onSelectOutlet={setActiveOutlet}
+              selectedOutlet={lockedOutlet || activeOutlet}
+              lockedOutlet={lockedOutlet}
+              onSelectOutlet={isOutletLocked ? undefined : setActiveOutlet}
               showToast={showToast}
               extractDailyValue={(outletMonths, dateStr) => {
                 if (!outletMonths) return 0;
@@ -1426,14 +1440,16 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
               >
                 <i className="fas fa-list mr-1"></i> List
               </button>
-              <button
-                onClick={() => setMatrixViewMode('OUTLET_PIVOT')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase transition-all ${
-                  matrixViewMode === 'OUTLET_PIVOT' ? 'bg-emerald-600 text-white shadow' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                <i className="fas fa-th mr-1"></i> Pivot Outlet
-              </button>
+              {!isOutletLocked && (
+                <button
+                  onClick={() => setMatrixViewMode('OUTLET_PIVOT')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-black uppercase transition-all ${
+                    matrixViewMode === 'OUTLET_PIVOT' ? 'bg-emerald-600 text-white shadow' : 'text-slate-400 hover:text-white'
+                  }`}
+                >
+                  <i className="fas fa-th mr-1"></i> Pivot Outlet
+                </button>
+              )}
             </div>
           </div>
         </div>
@@ -1514,7 +1530,7 @@ export const GuestSatisfactionModule: React.FC<Props> = ({
           /* OUTLET PIVOT VIEW */
           <div className="overflow-x-auto rounded-2xl border border-white/10 bg-slate-950/80">
             {(() => {
-              const pivotOutlets = isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet];
+              const pivotOutlets = lockedOutlet ? [lockedOutlet as Outlet] : (isRegionalView && (activeOutlet === 'ALL' || !activeOutlet) ? OUTLETS : [activeOutlet as Outlet]);
               return (
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>

@@ -55,16 +55,7 @@ export enum ModuleType {
   GOOGLE_SHEETS = 'GOOGLE_SHEETS',
   GMAIL = 'GMAIL',
   STRATEGI = 'STRATEGI',
-  VOID_BILL = 'VOID_BILL',
-  PROJECT_REPORT = 'PROJECT_REPORT'
-}
-
-export interface LaporanRecord {
-  id: string;
-  lokasi: string;
-  pekerjaan: string;
-  progres: string | number;
-  createdAt?: any;
+  VOID_BILL = 'VOID_BILL'
 }
 
 export interface VoidBillRecord {

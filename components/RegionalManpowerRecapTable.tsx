@@ -12,6 +12,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -28,23 +29,28 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [activeAreaFilter, setActiveAreaFilter] = useState<string>(selectedArea || 'ALL');
+  const isOutletLocked = Boolean(lockedOutlet);
+  const [activeAreaFilter, setActiveAreaFilter] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [divisionFilter, setDivisionFilter] = useState<'ALL' | 'SERVICE' | 'BAR' | 'KITCHEN'>('ALL');
   const [selectedOutletForSlotsModal, setSelectedOutletForSlotsModal] = useState<{ outlet: string; data: OutletManpowerData } | null>(null);
 
   React.useEffect(() => {
-    if (selectedArea) setActiveAreaFilter(selectedArea);
-  }, [selectedArea]);
+    if (!lockedOutlet && selectedArea) setActiveAreaFilter(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const monthName = MONTH_NAMES[selectedMonth];
 
   // Target Outlets
   const targetOutlets = useMemo(() => {
+    if (lockedOutlet) {
+      return [lockedOutlet];
+    }
     const activeNames = getActiveOutletNames();
     const activeAreas = getActiveRegionalAreas(activeNames);
     let list = [...activeNames];
@@ -54,7 +60,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
       list = activeAreas[activeAreaFilter];
     }
     return list;
-  }, [selectedOutlet, activeAreaFilter]);
+  }, [selectedOutlet, activeAreaFilter, lockedOutlet]);
 
   // Aggregate Manpower Data for all outlets
   const outletManpowerList = useMemo(() => {
@@ -81,6 +87,9 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
 
   // Group outlets by area
   const areaGroups = useMemo(() => {
+    if (lockedOutlet) {
+      return [{ areaName: getAreaForOutlet(lockedOutlet) || 'JAKARTA', rows: outletManpowerList }];
+    }
     const areas = ['JAKARTA', 'TANGGERANG', 'BEKASI & CIBUBUR'];
     if (activeAreaFilter !== 'ALL' && REGIONAL_AREAS[activeAreaFilter]) {
       return [{ areaName: activeAreaFilter, rows: outletManpowerList.filter(r => r.area === activeAreaFilter) }];
@@ -89,7 +98,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
       areaName: a,
       rows: outletManpowerList.filter(r => r.area === a)
     })).filter(g => g.rows.length > 0);
-  }, [outletManpowerList, activeAreaFilter]);
+  }, [outletManpowerList, activeAreaFilter, lockedOutlet]);
 
   // Regional Totals
   const regionalSummary = useMemo(() => {
@@ -156,7 +165,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
     // Title
     ws.mergeCells('A1:R1');
     const titleCell = ws.getCell('A1');
-    titleCell.value = `REPORT MAN POWER REGIONAL RESTORAN`;
+    titleCell.value = isOutletLocked ? `REPORT MAN POWER ${lockedOutlet}` : `REPORT MAN POWER REGIONAL RESTORAN`;
     titleCell.font = { name: 'Arial', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
     titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E1B4B' } };
     titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -234,7 +243,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
 
     // Grand total
     const gtRow = ws.addRow([
-      '', 'GRAND TOTAL REGIONAL', '',
+      '', isOutletLocked ? `TOTAL ${lockedOutlet}` : 'GRAND TOTAL REGIONAL', '',
       regionalSummary.budgetService,
       regionalSummary.actualService,
       regionalSummary.actualService - regionalSummary.budgetService,
@@ -263,10 +272,10 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
 
   // WhatsApp share handler
   const handleCopyWhatsApp = () => {
-    let text = `*👥 REPORT MAN POWER REGIONAL RESTORAN*\n`;
+    let text = isOutletLocked ? `*👥 REPORT MAN POWER — ${lockedOutlet}*\n` : `*👥 REPORT MAN POWER REGIONAL RESTORAN*\n`;
     text += `*Periode:* ${monthName} ${selectedYear}\n\n`;
 
-    text += `*📊 RINGKASAN REGIONAL:*\n`;
+    text += isOutletLocked ? `*📊 RINGKASAN OUTLET:*\n` : `*📊 RINGKASAN REGIONAL:*\n`;
     text += `• Total Manpower: *${regionalSummary.grandActual}* / ${regionalSummary.grandBudget} Orang (${regionalSummary.fulfillmentRate.toFixed(0)}%)\n`;
     text += `• Divisi Service: *${regionalSummary.actualService}* (Budget ${regionalSummary.budgetService})\n`;
     text += `• Divisi Bar: *${regionalSummary.actualBar}* (Budget ${regionalSummary.budgetBar})\n`;
@@ -299,10 +308,12 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
               <span className="text-xs text-slate-400 font-bold">{monthName} {selectedYear}</span>
             </div>
             <h2 className="text-xl sm:text-2xl font-black text-white uppercase italic tracking-tight">
-              Report Man Power Regional (Sesuai Inputan Setiap Outlet)
+              {isOutletLocked ? `Report Man Power — ${lockedOutlet}` : 'Report Man Power Regional (Sesuai Inputan Setiap Outlet)'}
             </h2>
             <p className="text-xs text-slate-400">
-              Monitoring alokasi personil in-house & external, budget vs actual per divisi (Service, Bar, Kitchen), serta status vacant slot di seluruh outlet.
+              {isOutletLocked
+                ? `Monitoring alokasi personil in-house & external, budget vs actual per divisi, serta status vacant slot di outlet ${lockedOutlet}.`
+                : 'Monitoring alokasi personil in-house & external, budget vs actual per divisi (Service, Bar, Kitchen), serta status vacant slot di seluruh outlet.'}
             </p>
           </div>
 
@@ -325,22 +336,29 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
         </div>
 
         {/* CONTROLS ROW */}
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 pt-3 border-t border-white/10">
-          <div>
-            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
-              Filter Area:
-            </label>
-            <select
-              value={activeAreaFilter}
-              onChange={e => setActiveAreaFilter(e.target.value)}
-              className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-emerald-500"
-            >
-              <option value="ALL">🌐 SEMUA AREA</option>
-              <option value="JAKARTA">📍 JAKARTA</option>
-              <option value="TANGGERANG">📍 TANGGERANG</option>
-              <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
-            </select>
-          </div>
+        <div className={`grid grid-cols-1 ${isOutletLocked ? 'sm:grid-cols-2' : 'sm:grid-cols-3'} gap-3 pt-3 border-t border-white/10`}>
+          {!isOutletLocked ? (
+            <div>
+              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
+                Filter Area:
+              </label>
+              <select
+                value={activeAreaFilter}
+                onChange={e => setActiveAreaFilter(e.target.value)}
+                className="w-full bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-amber-300 outline-none focus:border-emerald-500"
+              >
+                <option value="ALL">🌐 SEMUA AREA</option>
+                <option value="JAKARTA">📍 JAKARTA</option>
+                <option value="TANGGERANG">📍 TANGGERANG</option>
+                <option value="BEKASI & CIBUBUR">📍 BEKASI & CIBUBUR</option>
+              </select>
+            </div>
+          ) : (
+            <div className="flex items-center gap-2 bg-slate-950/80 border border-emerald-500/30 rounded-xl px-3 py-2">
+              <i className="fas fa-store text-emerald-400 text-xs"></i>
+              <span className="text-xs font-black text-emerald-300 uppercase">{lockedOutlet}</span>
+            </div>
+          )}
 
           <div>
             <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
@@ -363,21 +381,23 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
             </div>
           </div>
 
-          <div>
-            <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
-              Cari Outlet:
-            </label>
-            <div className="relative">
-              <i className="fas fa-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
-              <input
-                type="text"
-                value={searchQuery}
-                onChange={e => setSearchQuery(e.target.value)}
-                placeholder="Cari nama outlet..."
-                className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-500"
-              />
+          {!isOutletLocked && (
+            <div>
+              <label className="text-[10px] font-black text-slate-400 uppercase tracking-widest block mb-1">
+                Cari Outlet:
+              </label>
+              <div className="relative">
+                <i className="fas fa-search absolute left-3 top-2.5 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={e => setSearchQuery(e.target.value)}
+                  placeholder="Cari nama outlet..."
+                  className="w-full bg-slate-950 border border-white/10 rounded-xl pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500 outline-none focus:border-emerald-500"
+                />
+              </div>
             </div>
-          </div>
+          )}
         </div>
       </div>
 
@@ -386,7 +406,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
         {/* TOTAL REGIONAL MANPOWER */}
         <div className="bg-gradient-to-br from-emerald-950/60 via-slate-900 to-slate-950 p-5 rounded-3xl border border-emerald-500/30 shadow-xl">
           <div className="flex items-center justify-between text-slate-400 text-[10px] font-black uppercase tracking-wider">
-            <span>Total Manpower Regional</span>
+            <span>{isOutletLocked ? `Total Manpower ${lockedOutlet}` : 'Total Manpower Regional'}</span>
             <i className="fas fa-users text-emerald-400"></i>
           </div>
           <div className="text-3xl font-black text-white mt-2">
@@ -455,7 +475,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
           <div>
             <h3 className="text-base font-black text-white uppercase tracking-tight flex items-center gap-2">
               <i className="fas fa-sitemap text-emerald-400"></i>
-              Tabel Rekapitulasi Man Power Seluruh Outlet
+              {isOutletLocked ? `Tabel Rekapitulasi Man Power — ${lockedOutlet}` : 'Tabel Rekapitulasi Man Power Seluruh Outlet'}
             </h3>
             <p className="text-[11px] text-slate-400 font-medium">
               Alokasi staff, budget vs actual per divisi, dan status slot karyawan
@@ -703,7 +723,7 @@ export const RegionalManpowerRecapTable: React.FC<Props> = ({
               {/* GRAND TOTAL ROW */}
               <tr className="bg-gradient-to-r from-emerald-950/90 via-slate-900 to-emerald-950/90 text-white font-black text-xs border-t-2 border-emerald-500">
                 <td colSpan={3} className="py-3.5 px-4 uppercase tracking-widest text-emerald-300 flex items-center gap-2">
-                  🏆 GRAND TOTAL REGIONAL
+                  {isOutletLocked ? `🏆 TOTAL ${lockedOutlet}` : '🏆 GRAND TOTAL REGIONAL'}
                 </td>
                 {(divisionFilter === 'ALL' || divisionFilter === 'SERVICE') && (
                   <>

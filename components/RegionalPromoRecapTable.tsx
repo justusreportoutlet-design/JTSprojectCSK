@@ -13,6 +13,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -34,9 +35,11 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast,
 }) => {
+  const effectiveOutlet = lockedOutlet || selectedOutlet;
   const [statusFilter, setStatusFilter] = useState<'ALL' | 'ACTIVE' | 'INACTIVE'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedPromoDetail, setSelectedPromoDetail] = useState<PromoRegionalSummary | null>(null);
@@ -87,12 +90,15 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
     return 'OTHER';
   };
 
-  // Filter outlets by area
+  // Filter outlets by area / selected outlet
   const targetOutlets = useMemo(() => {
+    if (effectiveOutlet && effectiveOutlet !== 'ALL') {
+      return [effectiveOutlet];
+    }
     const activeOutlets = getActiveOutletNames();
     if (!selectedArea || selectedArea === 'ALL') return activeOutlets;
     return activeOutlets.filter(o => getAreaForOutlet(o) === selectedArea);
-  }, [selectedArea]);
+  }, [selectedArea, effectiveOutlet]);
 
   // Aggregate master list of all promos (active and historical/inactive)
   const masterPromosList: BankingPromoItem[] = useMemo(() => {
@@ -149,8 +155,10 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
     }
 
     // Pull from each outlet's data across months
-    const activeOutlets = getActiveOutletNames();
-    activeOutlets.forEach(outletName => {
+    const outletSource = (effectiveOutlet && effectiveOutlet !== 'ALL')
+      ? [effectiveOutlet]
+      : getActiveOutletNames();
+    outletSource.forEach(outletName => {
       const outletMonths = allOutletsData?.[outletName] || {};
       const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
 
@@ -164,8 +172,12 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
       }
     });
 
-    return Array.from(promoMap.values());
-  }, [data, allOutletsData, selectedMonth, promoConfigVersion]);
+    const allPromos = Array.from(promoMap.values());
+    if (lockedOutlet) {
+      return allPromos.filter(p => !p.targetOutlets || p.targetOutlets.includes('ALL') || p.targetOutlets.includes(lockedOutlet));
+    }
+    return allPromos;
+  }, [data, allOutletsData, selectedMonth, promoConfigVersion, effectiveOutlet, lockedOutlet]);
 
   // Aggregate stats for each promo across target outlets
   const promoSummaries: PromoRegionalSummary[] = useMemo(() => {
@@ -347,7 +359,7 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
                 <i className="fas fa-tags text-base"></i>
               </div>
               <h2 className="text-xl font-black text-white tracking-tight uppercase">
-                Rekapan Promo Bank Regional
+                {lockedOutlet ? `Rekapan Promo Bank (${lockedOutlet})` : 'Rekapan Promo Bank Regional'}
               </h2>
               <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black uppercase bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
                 {monthName} {selectedYear}
@@ -355,24 +367,26 @@ export const RegionalPromoRecapTable: React.FC<Props> = ({
             </div>
             <p className="text-slate-400 text-xs font-medium max-w-2xl">
               Monitoring seluruh promo perbankan aktif maupun riwayat promo yang pernah berjalan (kadaluarsa/non-aktif).
-              Menampilkan syarat &amp; ketentuan, partisipasi outlet, covers, realisasi omzet, serta diskon promo.
+              Menampilkan syarat &amp; ketentuan, covers, realisasi omzet, serta diskon promo.
             </p>
           </div>
 
           <div className="flex items-center gap-2">
-            <button
-              type="button"
-              onClick={() => {
-                if (typeof window !== 'undefined') {
-                  window.dispatchEvent(new CustomEvent('openOutletControl', { detail: { tab: 'PROMO' } }));
-                }
-              }}
-              className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all shadow-lg shadow-indigo-950/40 flex items-center gap-2 cursor-pointer active:scale-95 border border-indigo-400/30"
-              title="Atur penambahan promo dan pilihan outlet target di Outlet Control"
-            >
-              <i className="fas fa-store-alt text-amber-400"></i>
-              <span>Outlet Control Promo</span>
-            </button>
+            {!lockedOutlet && (
+              <button
+                type="button"
+                onClick={() => {
+                  if (typeof window !== 'undefined') {
+                    window.dispatchEvent(new CustomEvent('openOutletControl', { detail: { tab: 'PROMO' } }));
+                  }
+                }}
+                className="px-4 py-2.5 bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-black uppercase tracking-wider rounded-xl transition-all shadow-lg shadow-indigo-950/40 flex items-center gap-2 cursor-pointer active:scale-95 border border-indigo-400/30"
+                title="Atur penambahan promo dan pilihan outlet target di Outlet Control"
+              >
+                <i className="fas fa-store-alt text-amber-400"></i>
+                <span>Outlet Control Promo</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={handleExportExcel}

@@ -16,6 +16,7 @@ export interface RegionalMatrixReportProps {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
   // Function to extract numeric value for an outlet on a specific date (YYYY-MM-DD)
@@ -47,6 +48,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast,
   extractDailyValue,
@@ -57,6 +59,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
   valueUnit,
   description
 }) => {
+  const isOutletLocked = Boolean(lockedOutlet);
   const resolveViewMode = (mode?: string): 'HARIAN' | 'WEEKLY' | 'MONTHLY' | 'YTD' | 'COMPARE_WEEK' | 'COMPARE_MONTH' => {
     if (mode === 'COMPARE_LAST_WEEK' || mode === 'COMPARE_WEEK') return 'COMPARE_WEEK';
     if (mode === 'COMPARE_LAST_MONTH' || mode === 'COMPARE_MONTH') return 'COMPARE_MONTH';
@@ -95,9 +98,14 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     { num: 4, label: 'Week 4', range: `Tgl 22 - ${daysInMonth}`, startDay: 22, endDay: daysInMonth }
   ], [daysInMonth]);
 
+  const sourceOutlets = useMemo(() => {
+    return lockedOutlet ? [lockedOutlet] : OUTLETS;
+  }, [lockedOutlet]);
+
   // Filtered outlets
   const filteredOutlets = useMemo(() => {
-    return OUTLETS.filter(outlet => {
+    if (lockedOutlet) return [lockedOutlet];
+    return sourceOutlets.filter(outlet => {
       const area = getAreaForOutlet(outlet);
       if (activeArea !== 'ALL' && area !== activeArea) return false;
       if (selectedOutlet && selectedOutlet !== 'ALL' && outlet !== selectedOutlet) return false;
@@ -107,7 +115,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
       }
       return true;
     });
-  }, [activeArea, selectedOutlet, searchTerm]);
+  }, [sourceOutlets, activeArea, selectedOutlet, searchTerm, lockedOutlet]);
 
   // Daily Matrix Calculation for the entire month
   // outlet -> day (1..daysInMonth) -> value
@@ -115,7 +123,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     const matrix: Record<string, Record<number, number>> = {};
     const txMatrix: Record<string, Record<number, number>> = {};
 
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       const outletMonths = allOutletsData?.[outlet] || {};
       matrix[outlet] = {};
       txMatrix[outlet] = {};
@@ -130,13 +138,13 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     });
 
     return { matrix, txMatrix };
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth, extractDailyValue, extractDailyTxCount]);
+  }, [sourceOutlets, allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth, extractDailyValue, extractDailyTxCount]);
 
   // Weekly Matrix: outlet -> weekNum -> value
   const weeklyMatrix = useMemo(() => {
     const res: Record<string, Record<number, number>> = {};
 
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       res[outlet] = {};
       weeks.forEach(w => {
         let sum = 0;
@@ -148,14 +156,14 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     });
 
     return res;
-  }, [dailyMatrix, weeks, daysInMonth]);
+  }, [sourceOutlets, dailyMatrix, weeks, daysInMonth]);
 
   // Monthly Matrix for all 12 months of the year
   // outlet -> monthIndex (0..11) -> value
   const monthlyMatrix = useMemo(() => {
     const res: Record<string, Record<number, number>> = {};
 
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       res[outlet] = {};
       const outletMonths = allOutletsData?.[outlet] || {};
 
@@ -173,14 +181,14 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     });
 
     return res;
-  }, [allOutletsData, selectedYear, extractDailyValue]);
+  }, [sourceOutlets, allOutletsData, selectedYear, extractDailyValue]);
 
   // YTD Calculation: sum of months 0..selectedMonth
   const ytdMatrix = useMemo(() => {
     const res: Record<string, { totalYtd: number; avgMonthly: number; mtdShare: number }> = {};
     let grandYtd = 0;
 
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       let sum = 0;
       for (let m = 0; m <= selectedMonth; m++) {
         sum += monthlyMatrix[outlet]?.[m] || 0;
@@ -192,14 +200,14 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
     });
 
     // Compute share
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       if (grandYtd > 0) {
         res[outlet].mtdShare = (res[outlet].totalYtd / grandYtd) * 100;
       }
     });
 
     return { outletYtd: res, grandYtd };
-  }, [monthlyMatrix, selectedMonth]);
+  }, [sourceOutlets, monthlyMatrix, selectedMonth]);
 
   // Compare Last Week Data
   // Compare week W vs week W-1
@@ -245,7 +253,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
   // MTD Summary per outlet
   const mtdPerOutlet = useMemo(() => {
     const res: Record<string, number> = {};
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       let sum = 0;
       for (let d = 1; d <= daysInMonth; d++) {
         sum += dailyMatrix.matrix[outlet]?.[d] || 0;
@@ -253,7 +261,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
       res[outlet] = sum;
     });
     return res;
-  }, [dailyMatrix, daysInMonth]);
+  }, [sourceOutlets, dailyMatrix, daysInMonth]);
 
   // Previous Month Calculations for Compare Last Month
   const prevMonthIdx = selectedMonth === 0 ? 11 : selectedMonth - 1;
@@ -265,7 +273,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
   // Previous Month MTD per outlet
   const prevMonthPerOutlet = useMemo(() => {
     const res: Record<string, number> = {};
-    OUTLETS.forEach(outlet => {
+    sourceOutlets.forEach(outlet => {
       const outletMonths = allOutletsData?.[outlet] || {};
       let sum = 0;
       for (let d = 1; d <= daysInPrevMonth; d++) {
@@ -275,7 +283,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
       res[outlet] = sum;
     });
     return res;
-  }, [allOutletsData, prevMonthIdx, prevMonthYear, prevMonthKey, daysInPrevMonth, extractDailyValue]);
+  }, [sourceOutlets, allOutletsData, prevMonthIdx, prevMonthYear, prevMonthKey, daysInPrevMonth, extractDailyValue]);
 
   // Compare Last Month Data
   const compareMonthData = useMemo(() => {
@@ -381,7 +389,9 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
       // Title
       sheet.mergeCells('A1:J1');
       const titleCell = sheet.getCell('A1');
-      titleCell.value = `LAPORAN REGIONAL: ${title.toUpperCase()} - ${monthName.toUpperCase()} ${selectedYear}`;
+      titleCell.value = isOutletLocked
+        ? `LAPORAN ${title.toUpperCase()} (${lockedOutlet}) - ${monthName.toUpperCase()} ${selectedYear}`
+        : `LAPORAN REGIONAL: ${title.toUpperCase()} - ${monthName.toUpperCase()} ${selectedYear}`;
       titleCell.font = { name: 'Arial', size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
       titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
       titleCell.alignment = { horizontal: 'center', vertical: 'middle' };
@@ -408,8 +418,8 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
         // Total Row
         const totRowVals: any[] = [
           '',
-          'TOTAL REGIONAL',
-          activeArea,
+          isOutletLocked ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL',
+          isOutletLocked ? getAreaForOutlet(lockedOutlet || '') : activeArea,
           ...Array.from({ length: daysInMonth }, (_, i) => dailyGrandTotals.totals[i + 1] || 0),
           dailyGrandTotals.mtdTotal
         ];
@@ -438,8 +448,8 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
 
         sheet.addRow([
           '',
-          'TOTAL REGIONAL',
-          activeArea,
+          isOutletLocked ? `TOTAL ${lockedOutlet}` : 'TOTAL REGIONAL',
+          isOutletLocked ? getAreaForOutlet(lockedOutlet || '') : activeArea,
           weeklyGrandTotals[1] || 0,
           weeklyGrandTotals[2] || 0,
           weeklyGrandTotals[3] || 0,
@@ -612,37 +622,43 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
           </div>
           <h2 className="text-2xl font-black text-white uppercase italic tracking-tighter mt-1 flex items-center gap-3">
             <i className={`fas ${icon} ${scheme.icon}`}></i>
-            Laporan Regional {title}
+            {isOutletLocked ? `${title} — ${lockedOutlet}` : `Laporan Regional ${title}`}
           </h2>
           <p className="text-xs text-slate-400 mt-0.5">
-            {subtitle || `Konsolidasi matriks harian, mingguan, bulanan, YTD, dan perbandingan minggu lalu untuk seluruh outlet.`}
+            {subtitle || (isOutletLocked
+              ? `Konsolidasi matriks harian, mingguan, bulanan, YTD, dan perbandingan minggu lalu untuk outlet ${lockedOutlet}.`
+              : `Konsolidasi matriks harian, mingguan, bulanan, YTD, dan perbandingan minggu lalu untuk seluruh outlet.`)}
           </p>
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          {/* Area Selector */}
-          <select
-            value={activeArea}
-            onChange={(e) => setActiveArea(e.target.value)}
-            className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
-          >
-            <option value="ALL">Semua Area</option>
-            <option value="JAKARTA">JAKARTA</option>
-            <option value="TANGGERANG">TANGGERANG</option>
-            <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
-          </select>
+          {!isOutletLocked && (
+            <>
+              {/* Area Selector */}
+              <select
+                value={activeArea}
+                onChange={(e) => setActiveArea(e.target.value)}
+                className="bg-slate-950 border border-white/10 rounded-xl px-3 py-2 text-xs font-bold text-white outline-none cursor-pointer"
+              >
+                <option value="ALL">Semua Area</option>
+                <option value="JAKARTA">JAKARTA</option>
+                <option value="TANGGERANG">TANGGERANG</option>
+                <option value="BEKASI & CIBUBUR">BEKASI & CIBUBUR</option>
+              </select>
 
-          {/* Search */}
-          <div className="relative">
-            <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
-            <input
-              type="text"
-              placeholder="Cari outlet..."
-              value={searchTerm}
-              onChange={(e) => setSearchTerm(e.target.value)}
-              className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
-            />
-          </div>
+              {/* Search */}
+              <div className="relative">
+                <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
+                <input
+                  type="text"
+                  placeholder="Cari outlet..."
+                  value={searchTerm}
+                  onChange={(e) => setSearchTerm(e.target.value)}
+                  className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-36 focus:w-48 transition-all"
+                />
+              </div>
+            </>
+          )}
 
           {/* Export Excel */}
           <button
@@ -761,7 +777,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
         {/* Rata-rata Harian */}
         <div className="glass-card p-4 rounded-2xl bg-slate-900/80 border border-white/10">
           <div className="text-[10px] font-black text-slate-400 uppercase tracking-wider">
-            Rata-rata Regional / Hari
+            {isOutletLocked ? `Rata-rata ${lockedOutlet} / Hari` : 'Rata-rata Regional / Hari'}
           </div>
           <div className="text-2xl font-black text-blue-300 font-mono mt-1">
             {daysInMonth > 0 ? formatVal(Math.round(dailyGrandTotals.mtdTotal / daysInMonth)) : '-'}
@@ -836,12 +852,16 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
                       {idx + 1}
                     </td>
                     <td className="p-3 font-black text-white border-r border-white/5 bg-slate-950/80 sticky left-12 z-20 truncate">
-                      <button
-                        onClick={() => onSelectOutlet && onSelectOutlet(outlet)}
-                        className="hover:underline hover:text-amber-300 text-left cursor-pointer"
-                      >
-                        {outlet}
-                      </button>
+                      {!isOutletLocked && onSelectOutlet ? (
+                        <button
+                          onClick={() => onSelectOutlet(outlet)}
+                          className="hover:underline hover:text-amber-300 text-left cursor-pointer"
+                        >
+                          {outlet}
+                        </button>
+                      ) : (
+                        <span>{outlet}</span>
+                      )}
                     </td>
                     <td className="p-3 text-center text-slate-400 border-r border-white/5 text-[10px]">
                       {getAreaForOutlet(outlet)}
@@ -863,7 +883,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-amber-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-amber-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   {Array.from({ length: daysInMonth }, (_, i) => i + 1).map(d => (
                     <td key={d} className="p-2 text-right font-mono font-black text-amber-300 border-r border-white/10 bg-slate-900">
@@ -934,7 +954,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-indigo-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-indigo-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   {weeks.map(w => (
                     <td key={w.num} className="p-3 text-right font-mono font-black text-indigo-300 border-r border-white/10 bg-slate-900">
@@ -1007,7 +1027,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-blue-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-blue-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   {MONTH_NAMES.map((_, mIdx) => (
                     <td key={mIdx} className="p-2.5 text-right font-mono font-black text-blue-300 border-r border-white/10 bg-slate-900">
@@ -1092,7 +1112,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-emerald-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-emerald-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   <td className="p-3 text-right font-mono font-black text-emerald-300 bg-emerald-950/60 border-r border-white/10">
                     {formatVal(ytdMatrix.grandYtd)}
@@ -1189,7 +1209,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-purple-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-purple-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   <td className="p-3 text-right font-mono font-black text-purple-300 bg-purple-950/60 border-r border-white/10">
                     {formatVal(compareWeekData.totalCur)}
@@ -1295,7 +1315,7 @@ export const RegionalMatrixReportTable: React.FC<RegionalMatrixReportProps> = ({
               <tfoot className="sticky bottom-0 z-30 bg-slate-950 text-white font-black text-xs border-t-2 border-purple-500/40">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider text-purple-300 sticky left-0 z-40 bg-slate-950">
-                    TOTAL REGIONAL ({filteredOutlets.length} OUTLET)
+                    {isOutletLocked ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredOutlets.length} OUTLET)`}
                   </td>
                   <td className="p-3 text-right font-mono font-black text-purple-300 bg-purple-950/60 border-r border-white/10">
                     {formatVal(compareMonthData.totalCur)}

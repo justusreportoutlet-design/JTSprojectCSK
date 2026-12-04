@@ -269,12 +269,12 @@ const Header: React.FC<Props> = ({
           </button>
 
           <button 
-            onClick={() => onModuleSelect(ModuleType.PROJECT_REPORT)}
-            className={`px-2.5 py-1.5 h-9 rounded-xl flex items-center gap-1.5 text-xs font-black transition-all ${activeModule === ModuleType.PROJECT_REPORT ? 'purple-gradient-bg text-white shadow-lg shadow-purple-900/40' : 'bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/30'}`}
-            title="CSK Project Report (Irit Kuota)"
+            onClick={() => onModuleSelect(ModuleType.REGIONAL_REPORT, 'OVERVIEW')}
+            className={`px-2.5 py-1.5 h-9 rounded-xl flex items-center gap-1.5 text-xs font-black transition-all ${activeModule === ModuleType.REGIONAL_REPORT ? 'purple-gradient-bg text-white shadow-lg shadow-purple-900/40' : 'bg-indigo-600/20 hover:bg-indigo-600/30 text-indigo-300 border border-indigo-500/30'}`}
+            title={user.selectedOutlet ? `Halaman Regional (${user.selectedOutlet})` : 'Halaman Regional'}
           >
-            <i className="fas fa-clipboard-list text-xs"></i>
-            <span className="hidden sm:inline uppercase text-[9px] tracking-wider">CSK Report</span>
+            <i className="fas fa-globe-asia text-xs"></i>
+            <span className="hidden sm:inline uppercase text-[9px] tracking-wider">Regional</span>
           </button>
 
           <button 

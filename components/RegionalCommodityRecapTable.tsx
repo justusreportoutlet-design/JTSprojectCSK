@@ -11,6 +11,7 @@ interface Props {
   selectedYear: number;
   selectedArea?: string;
   selectedOutlet?: string;
+  lockedOutlet?: string;
   onSelectOutlet?: (outlet: string) => void;
   showToast?: (msg: string, type?: 'success' | 'error' | 'info') => void;
 }
@@ -52,25 +53,27 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
   selectedYear,
   selectedArea = 'ALL',
   selectedOutlet = '',
+  lockedOutlet,
   onSelectOutlet,
   showToast
 }) => {
-  const [localArea, setLocalArea] = useState<string>(selectedArea || 'ALL');
+  const [localArea, setLocalArea] = useState<string>(lockedOutlet ? 'ALL' : (selectedArea || 'ALL'));
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [viewMode, setViewMode] = useState<'SUMMARY' | 'DAILY_MATRIX' | 'ITEM_RANKING' | 'DETAIL_ITEMS'>('SUMMARY');
   const [matrixDivision, setMatrixDivision] = useState<'ALL' | 'KITCHEN' | 'BAR'>('ALL');
   const [selectedOutletDetail, setSelectedOutletDetail] = useState<CommodityOutletRow | null>(null);
 
   React.useEffect(() => {
-    if (selectedArea) setLocalArea(selectedArea);
-  }, [selectedArea]);
+    if (lockedOutlet) setLocalArea('ALL');
+    else if (selectedArea) setLocalArea(selectedArea);
+  }, [selectedArea, lockedOutlet]);
 
   const monthKey = `${selectedYear}-${String(selectedMonth + 1).padStart(2, '0')}`;
   const daysInMonth = new Date(selectedYear, selectedMonth + 1, 0).getDate();
 
   // Compile commodity data for each outlet
   const outletRows: CommodityOutletRow[] = useMemo(() => {
-    const activeNames = getActiveOutletNames();
+    const activeNames = lockedOutlet ? [lockedOutlet] : getActiveOutletNames();
     return activeNames.map(outletName => {
       const outletMonths = allOutletsData?.[outletName] || {};
       const mData = outletMonths[String(selectedMonth)] || outletMonths[selectedMonth] || {};
@@ -228,13 +231,17 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
         items: allItems.sort((a, b) => b.subtotal - a.subtotal)
       };
     });
-  }, [allOutletsData, selectedMonth, selectedYear, monthKey, daysInMonth]);
+  }, [allOutletsData, data, selectedOutlet, lockedOutlet, selectedMonth, selectedYear, monthKey, daysInMonth]);
 
   // Filtered rows
   const filteredRows = useMemo(() => {
     return outletRows.filter(row => {
-      if (localArea !== 'ALL' && row.area !== localArea) return false;
-      if (selectedOutlet && selectedOutlet !== 'ALL' && row.outlet !== selectedOutlet) return false;
+      if (lockedOutlet) {
+        if (row.outlet !== lockedOutlet) return false;
+      } else {
+        if (localArea !== 'ALL' && row.area !== localArea) return false;
+        if (selectedOutlet && selectedOutlet !== 'ALL' && row.outlet !== selectedOutlet) return false;
+      }
       if (searchQuery.trim()) {
         const q = searchQuery.toLowerCase();
         const matchOutlet = row.outlet.toLowerCase().includes(q);
@@ -244,7 +251,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       }
       return true;
     });
-  }, [outletRows, localArea, selectedOutlet, searchQuery]);
+  }, [outletRows, localArea, selectedOutlet, lockedOutlet, searchQuery]);
 
   // Overall Totals
   const grandTotal = useMemo(() => {
@@ -324,7 +331,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       // Title
       sheet.mergeCells('A1:L1');
       const titleCell = sheet.getCell('A1');
-      titleCell.value = `REKAPAN BELANJA COMMODITY KITCHEN & BAR - REGIONAL`;
+      titleCell.value = `REKAPAN BELANJA COMMODITY KITCHEN & BAR - ${lockedOutlet ? lockedOutlet : 'REGIONAL'}`;
       titleCell.font = { size: 14, bold: true, color: { argb: 'FFFFFFFF' } };
       titleCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF1E293B' } };
       titleCell.alignment = { vertical: 'middle', horizontal: 'center' };
@@ -333,7 +340,9 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       // Subtitle
       sheet.mergeCells('A2:L2');
       const subCell = sheet.getCell('A2');
-      subCell.value = `Periode: ${MONTHS[selectedMonth]} ${selectedYear} | Area: ${localArea}`;
+      subCell.value = lockedOutlet
+        ? `Periode: ${MONTHS[selectedMonth]} ${selectedYear} | Outlet: ${lockedOutlet}`
+        : `Periode: ${MONTHS[selectedMonth]} ${selectedYear} | Area: ${localArea}`;
       subCell.font = { size: 10, italic: true, color: { argb: 'FF94A3B8' } };
       subCell.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FF0F172A' } };
       subCell.alignment = { vertical: 'middle', horizontal: 'center' };
@@ -388,8 +397,8 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       // Total Row
       const totalRow = sheet.addRow([
         'TOTAL',
-        'REGIONAL SUMMARY',
-        localArea,
+        lockedOutlet || 'REGIONAL SUMMARY',
+        lockedOutlet ? '-' : localArea,
         grandTotal.sumKitchen,
         grandTotal.sumBar,
         grandTotal.sumTotal,
@@ -446,11 +455,11 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
               <h2 className="text-lg font-black text-white uppercase tracking-tight flex items-center gap-2">
                 Rekapan Belanja Commodity Kitchen & Bar
                 <span className="text-[10px] px-2 py-0.5 rounded-full bg-indigo-500/20 text-indigo-300 font-bold border border-indigo-500/30">
-                  Regional
+                  {lockedOutlet || 'Regional'}
                 </span>
               </h2>
               <p className="text-xs text-slate-400">
-                Breakdown belanja Commodity harian divisi Kitchen dan Bar seluruh outlet • {MONTHS[selectedMonth]} {selectedYear}
+                Breakdown belanja Commodity harian divisi Kitchen dan Bar {lockedOutlet ? `outlet ${lockedOutlet}` : 'seluruh outlet'} • {MONTHS[selectedMonth]} {selectedYear}
               </p>
             </div>
           </div>
@@ -461,7 +470,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
           {/* Tab Navigation */}
           <div className="bg-slate-950 p-1 rounded-2xl border border-white/10 flex items-center">
             {[
-              { id: 'SUMMARY', label: 'Ringkasan Outlet', icon: 'fa-table' },
+              { id: 'SUMMARY', label: lockedOutlet ? 'Ringkasan Outlet' : 'Ringkasan Outlet', icon: 'fa-table' },
               { id: 'DAILY_MATRIX', label: 'Daily Matrix', icon: 'fa-calendar-alt' },
               { id: 'ITEM_RANKING', label: 'Top Item', icon: 'fa-trophy' },
               { id: 'DETAIL_ITEMS', label: 'Log Transaksi', icon: 'fa-list' }
@@ -481,23 +490,25 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
           </div>
 
           {/* Area Filter */}
-          <select
-            value={localArea}
-            onChange={e => setLocalArea(e.target.value)}
-            className="px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none focus:border-amber-400 cursor-pointer"
-          >
-            <option value="ALL">Semua Area</option>
-            {Object.keys(REGIONAL_AREAS).map(a => (
-              <option key={a} value={a}>{a}</option>
-            ))}
-          </select>
+          {!lockedOutlet && (
+            <select
+              value={localArea}
+              onChange={e => setLocalArea(e.target.value)}
+              className="px-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none focus:border-amber-400 cursor-pointer"
+            >
+              <option value="ALL">Semua Area</option>
+              {Object.keys(REGIONAL_AREAS).map(a => (
+                <option key={a} value={a}>{a}</option>
+              ))}
+            </select>
+          )}
 
           {/* Search Box */}
           <div className="relative">
             <i className="fas fa-search absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 text-xs"></i>
             <input
               type="text"
-              placeholder="Cari outlet atau item..."
+              placeholder={lockedOutlet ? 'Cari nama item...' : 'Cari outlet atau item...'}
               value={searchQuery}
               onChange={e => setSearchQuery(e.target.value)}
               className="pl-8 pr-3 py-2 bg-slate-950 border border-white/10 rounded-xl text-xs font-bold text-white outline-none w-44 focus:w-56 transition-all"
@@ -678,7 +689,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
               <tfoot className="sticky bottom-0 z-20 bg-slate-950 font-black text-white border-t-2 border-amber-500/40 text-[11px]">
                 <tr>
                   <td colSpan={3} className="p-3 text-center uppercase tracking-wider bg-slate-950">
-                    TOTAL REGIONAL ({filteredRows.length} OUTLET)
+                    {lockedOutlet ? `TOTAL ${lockedOutlet}` : `TOTAL REGIONAL (${filteredRows.length} OUTLET)`}
                   </td>
                   <td className="p-3 text-right font-mono text-orange-400 bg-orange-950/30">
                     Rp {grandTotal.sumKitchen.toLocaleString('id-ID')}
@@ -801,7 +812,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
               </div>
               <div>
                 <h3 className="text-sm font-black text-white uppercase">Top Belanja Commodity Kitchen</h3>
-                <p className="text-[10px] text-slate-400">Peringkat item commodity kitchen berdasarkan total pengeluaran regional</p>
+                <p className="text-[10px] text-slate-400">Peringkat item commodity kitchen berdasarkan total pengeluaran {lockedOutlet || 'regional'}</p>
               </div>
             </div>
 
@@ -845,7 +856,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
               </div>
               <div>
                 <h3 className="text-sm font-black text-white uppercase">Top Belanja Commodity Bar</h3>
-                <p className="text-[10px] text-slate-400">Peringkat item commodity bar berdasarkan total pengeluaran regional</p>
+                <p className="text-[10px] text-slate-400">Peringkat item commodity bar berdasarkan total pengeluaran {lockedOutlet || 'regional'}</p>
               </div>
             </div>
 
@@ -887,7 +898,7 @@ export const RegionalCommodityRecapTable: React.FC<Props> = ({
       {viewMode === 'DETAIL_ITEMS' && (
         <div className="glass-card rounded-3xl border border-white/10 overflow-hidden shadow-2xl bg-slate-900/90 p-4">
           <div className="mb-3 flex justify-between items-center text-xs text-slate-400">
-            <span>Log Transaksi Belanja Commodity Seluruh Outlet ({filteredRows.reduce((a, b) => a + b.items.length, 0)} item)</span>
+            <span>Log Transaksi Belanja Commodity {lockedOutlet || 'Seluruh Outlet'} ({filteredRows.reduce((a, b) => a + b.items.length, 0)} item)</span>
           </div>
           <div className="max-h-[65vh] overflow-y-auto custom-scrollbar">
             <table className="w-full text-left text-xs text-slate-300 border-collapse">

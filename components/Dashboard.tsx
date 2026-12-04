@@ -6,11 +6,12 @@ interface Props {
   isAdmin?: boolean;
   onToggleFS?: () => void;
   onOpenLogisticsInput?: () => void;
+  selectedOutlet?: string;
 }
 
-const Dashboard: React.FC<Props> = ({ onSelect, isAdmin, onToggleFS, onOpenLogisticsInput }) => {
+const Dashboard: React.FC<Props> = ({ onSelect, isAdmin, onToggleFS, onOpenLogisticsInput, selectedOutlet }) => {
   const cards = [
-    { type: ModuleType.PROJECT_REPORT, label: 'CSK Project Report', icon: 'fa-clipboard-list', color: 'from-purple-600 to-indigo-800', desc: 'Laporan Pekerjaan Lapangan, Progres Harian & Irit Kuota' },
+    { type: ModuleType.REGIONAL_REPORT, label: selectedOutlet ? `Halaman Regional (${selectedOutlet})` : 'Halaman Regional', icon: 'fa-globe-asia', color: 'from-indigo-600 to-purple-800', desc: selectedOutlet ? `Ringkasan Performa & Analitik Khusus ${selectedOutlet}` : 'Ringkasan Performa & Analitik Regional' },
     { type: ModuleType.SALES, label: 'Daily Revenue', icon: 'fa-cash-register', color: 'from-emerald-600 to-teal-800', desc: 'Revenue, Covers & Avg Check' },
     { type: ModuleType.RECEIVING_SHEET, label: 'Receiving Sheet', icon: 'fa-file-invoice-dollar', color: 'from-amber-500 to-yellow-600', desc: 'Laporan Belanja & Cost Supplier Harian' },
     { type: ModuleType.PATTY_CASH_EXPENSE, label: 'Patty Cash Expense', icon: 'fa-wallet', color: 'from-amber-500 to-orange-600', desc: 'Belanja Patty Cash & Matrix Detail Item' },
