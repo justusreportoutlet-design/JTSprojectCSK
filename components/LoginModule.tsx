@@ -5,6 +5,7 @@ import { Outlet, ModuleType, OutletConfig } from '../types';
 import { getActiveOutletConfigs, isOutletInactive } from '../constants';
 import { safeStorage } from '../lib/safeStorage';
 import { OutletControlModal } from './OutletControlModal';
+import { claimEmailSessionLock, checkEmailSessionLock } from '../services/cloudService';
 
 interface Props {
   onLogin: (email: string, outlet: Outlet) => void;
@@ -67,6 +68,7 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
   const [inactivityLoggedOut, setInactivityLoggedOut] = useState<boolean>(
     () => safeStorage.getItem('BARN_INACTIVITY_LOGGED_OUT') === 'true'
   );
+  const [emailLockError, setEmailLockError] = useState<string | null>(null);
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -108,6 +110,7 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
     }
 
     setLoading(true);
+    setEmailLockError(null);
     safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
     safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(Date.now()));
     setInactivityLoggedOut(false);
@@ -124,6 +127,15 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
       console.warn('[LoginModule] Auth anonymous notice:', err);
     }
 
+    const lockRes = await claimEmailSessionLock(cleanEmail, selectedOutlet);
+    if (!lockRes.allowed) {
+      const msg = `Email ${cleanEmail} sedang login di outlet ${lockRes.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`;
+      setEmailLockError(msg);
+      showToast?.(msg, 'error');
+      setLoading(false);
+      return;
+    }
+
     safeStorage.setItem('MANUAL_USER_EMAIL', cleanEmail);
     safeStorage.setItem('BARN_USER_SESSION', cleanEmail);
     safeStorage.setItem('BARN_SELECTED_OUTLET', selectedOutlet);
@@ -136,6 +148,7 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
   const handleGoogleLogin = async () => {
     setLoading(true);
     setNetworkError(false);
+    setEmailLockError(null);
     safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
     safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(Date.now()));
     setInactivityLoggedOut(false);
@@ -146,16 +159,45 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
       const result = await signInWithPopup(auth, provider);
       if (result.user.email) {
         const userEmail = result.user.email.toLowerCase();
-        setEmailInput(userEmail);
-        safeStorage.setItem('MANUAL_USER_EMAIL', userEmail);
-        safeStorage.setItem('BARN_USER_SESSION', userEmail);
-        
+
         if (selectedOutlet && !isOutletInactive(selectedOutlet)) {
+          const lockRes = await claimEmailSessionLock(userEmail, selectedOutlet);
+          if (!lockRes.allowed) {
+            const msg = `Email ${userEmail} sedang login di outlet ${lockRes.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`;
+            await auth.signOut().catch(() => {});
+            safeStorage.removeItem('MANUAL_USER_EMAIL');
+            safeStorage.removeItem('BARN_USER_SESSION');
+            setFirebaseUser(null);
+            setEmailInput('');
+            setEmailLockError(msg);
+            showToast?.(msg, 'error');
+            setLoading(false);
+            return;
+          }
+          setEmailInput(userEmail);
+          safeStorage.setItem('MANUAL_USER_EMAIL', userEmail);
+          safeStorage.setItem('BARN_USER_SESSION', userEmail);
           safeStorage.setItem('BARN_SELECTED_OUTLET', selectedOutlet);
           showToast?.(`Login Google berhasil! Membuka ${selectedOutlet}...`, 'success');
           onLogin(userEmail, selectedOutlet as Outlet);
           return;
         } else {
+          const preCheck = await checkEmailSessionLock(userEmail);
+          if (preCheck.locked) {
+            const msg = `Email ${userEmail} sedang login di outlet ${preCheck.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`;
+            await auth.signOut().catch(() => {});
+            safeStorage.removeItem('MANUAL_USER_EMAIL');
+            safeStorage.removeItem('BARN_USER_SESSION');
+            setFirebaseUser(null);
+            setEmailInput('');
+            setEmailLockError(msg);
+            showToast?.(msg, 'error');
+            setLoading(false);
+            return;
+          }
+          setEmailInput(userEmail);
+          safeStorage.setItem('MANUAL_USER_EMAIL', userEmail);
+          safeStorage.setItem('BARN_USER_SESSION', userEmail);
           if (selectedOutlet && isOutletInactive(selectedOutlet)) {
             setSelectedOutlet('');
             safeStorage.removeItem('BARN_SELECTED_OUTLET');
@@ -207,6 +249,7 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
     safeStorage.removeItem('BARN_USER_SESSION');
     safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
     setInactivityLoggedOut(false);
+    setEmailLockError(null);
     setFirebaseUser(null);
     setEmailInput('');
     setSelectedOutlet('');
@@ -271,6 +314,16 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
             <p className="text-indigo-400 text-[8px] sm:text-[9px] font-black uppercase tracking-[0.4em]">SUPPORT BY CHRISTIAN</p>
           </div>
         </div>
+
+        {/* Email Lock Error Banner */}
+        {emailLockError && (
+          <div className="mb-4 p-3.5 bg-red-500/15 border border-red-500/40 rounded-2xl flex items-start gap-2.5 text-left animate-fade-in">
+            <i className="fas fa-user-lock text-red-400 text-sm mt-0.5 flex-shrink-0"></i>
+            <p className="text-red-200 text-xs leading-relaxed font-semibold">
+              {emailLockError}
+            </p>
+          </div>
+        )}
 
         {/* Inactivity Auto-Logout Banner */}
         {inactivityLoggedOut && (

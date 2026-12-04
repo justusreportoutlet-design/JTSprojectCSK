@@ -14,7 +14,8 @@ import {
   limit,
   serverTimestamp,
   deleteField,
-  deleteDoc
+  deleteDoc,
+  runTransaction
 } from "firebase/firestore";
 import { auth, db } from "../firebase";
 import { safeStorage } from "../lib/safeStorage";
@@ -1274,4 +1275,184 @@ export function resetQuotaExceeded() {
 
 export function isQuotaExceeded(): boolean {
   return !checkQuota();
+}
+
+const SESSION_LOCK_TTL_MS = 10 * 60 * 1000; // 10 menit
+let fallbackTabSessionId = '';
+
+export function getDeviceSessionId(): string {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      let sid = window.sessionStorage.getItem('BARN_TAB_SESSION_ID');
+      if (!sid) {
+        sid = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+        window.sessionStorage.setItem('BARN_TAB_SESSION_ID', sid);
+      }
+      return sid;
+    }
+  } catch {
+    // Fallback below
+  }
+  if (!fallbackTabSessionId) {
+    fallbackTabSessionId = `sess_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  }
+  return fallbackTabSessionId;
+}
+
+function getEmailLockDocId(email: string): string {
+  const normalized = (email || '').trim().toLowerCase();
+  let hash = 0;
+  for (let i = 0; i < normalized.length; i++) {
+    hash = ((hash << 5) - hash + normalized.charCodeAt(i)) | 0;
+  }
+  const hashHex = Math.abs(hash).toString(36);
+  const safePart = normalized.replace(/@/g, '_at_').replace(/[^a-z0-9_.-]/g, '_').slice(0, 95) || 'user';
+  return `email_lock_${safePart}_${hashHex}`.slice(0, 128);
+}
+
+export async function checkEmailSessionLock(email: string): Promise<{ locked: boolean; activeOutlet?: string }> {
+  const normalized = (email || '').trim().toLowerCase();
+  if (!normalized) return { locked: false };
+  try {
+    const lockRef = doc(db, 'system_config', getEmailLockDocId(normalized));
+    let snap;
+    try {
+      snap = await getDocFromServer(lockRef);
+    } catch {
+      snap = await getDoc(lockRef);
+    }
+    if (snap.exists()) {
+      const d = snap.data();
+      const mySessionId = getDeviceSessionId();
+      const lastActiveAt = Number(d.lastActiveAt || 0);
+      const isLockedByOther =
+        d.active === true &&
+        Boolean(d.sessionId) &&
+        d.sessionId !== mySessionId &&
+        lastActiveAt > 0 &&
+        Date.now() - lastActiveAt < SESSION_LOCK_TTL_MS;
+      if (isLockedByOther) {
+        return { locked: true, activeOutlet: d.outlet || 'outlet lain' };
+      }
+    }
+  } catch {
+    // Ignore network error during pre-check
+  }
+  return { locked: false };
+}
+
+export async function claimEmailSessionLock(
+  email: string,
+  outlet: string
+): Promise<{ allowed: boolean; activeOutlet?: string }> {
+  const normalized = (email || '').trim().toLowerCase();
+  if (!normalized) return { allowed: false };
+  const mySessionId = getDeviceSessionId();
+  const lockRef = doc(db, 'system_config', getEmailLockDocId(normalized));
+
+  try {
+    const result = await runTransaction(db, async (tx) => {
+      const snap = await tx.get(lockRef);
+      if (snap.exists()) {
+        const d = snap.data();
+        const lastActiveAt = Number(d.lastActiveAt || 0);
+        const isLockedByOther =
+          d.active === true &&
+          Boolean(d.sessionId) &&
+          d.sessionId !== mySessionId &&
+          lastActiveAt > 0 &&
+          Date.now() - lastActiveAt < SESSION_LOCK_TTL_MS;
+        if (isLockedByOther) {
+          return { allowed: false, activeOutlet: d.outlet || 'outlet lain' };
+        }
+      }
+      tx.set(
+        lockRef,
+        {
+          email: normalized,
+          outlet: outlet || 'OUTLET',
+          sessionId: mySessionId,
+          active: true,
+          lastActiveAt: Date.now(),
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+      return { allowed: true };
+    });
+    return result;
+  } catch (err) {
+    console.warn('[SessionLock] Transaction notice:', err);
+    const fallbackCheck = await checkEmailSessionLock(normalized);
+    if (fallbackCheck.locked) {
+      return { allowed: false, activeOutlet: fallbackCheck.activeOutlet };
+    }
+    return { allowed: true };
+  }
+}
+
+export async function refreshEmailSessionLock(
+  email: string,
+  outlet: string,
+  lastActiveAtMs: number
+): Promise<void> {
+  const normalized = (email || '').trim().toLowerCase();
+  if (!normalized) return;
+  const mySessionId = getDeviceSessionId();
+  const lockRef = doc(db, 'system_config', getEmailLockDocId(normalized));
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(lockRef);
+      if (snap.exists()) {
+        const d = snap.data();
+        if (d.active === true && d.sessionId && d.sessionId !== mySessionId) {
+          return;
+        }
+      }
+      tx.set(
+        lockRef,
+        {
+          email: normalized,
+          outlet: outlet || 'OUTLET',
+          sessionId: mySessionId,
+          active: true,
+          lastActiveAt: lastActiveAtMs,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    });
+  } catch {
+    // Ignore background heartbeat failure
+  }
+}
+
+export async function releaseEmailSessionLock(email: string): Promise<void> {
+  const normalized = (email || '').trim().toLowerCase();
+  if (!normalized) return;
+  const mySessionId = getDeviceSessionId();
+  const lockRef = doc(db, 'system_config', getEmailLockDocId(normalized));
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(lockRef);
+      if (!snap.exists()) return;
+      const d = snap.data();
+      if (d.sessionId && d.sessionId !== mySessionId) {
+        return;
+      }
+      tx.set(
+        lockRef,
+        {
+          active: false,
+          sessionId: '',
+          outlet: '',
+          lastActiveAt: 0,
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    });
+  } catch {
+    // Ignore release failure
+  }
 }

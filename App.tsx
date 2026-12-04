@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
 import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection } from './services/cloudService';
+import { fetchUserData, saveGlobalData, saveOutletData, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -1117,6 +1117,24 @@ const App: React.FC = () => {
         }
       }
 
+      // Enforce single active user per email across all outlets/devices
+      const lockRes = await claimEmailSessionLock(cleanEmail, outletKey);
+      if (!lockRes.allowed) {
+        safeStorage.removeItem('BARN_USER_SESSION');
+        safeStorage.removeItem('MANUAL_USER_EMAIL');
+        safeStorage.removeItem('BARN_SELECTED_OUTLET');
+        safeStorage.removeItem('BARN_LAST_ACTIVITY_AT');
+        await signOut(auth).catch(() => {});
+        setUser({ email: '', isLoggedIn: false, selectedOutlet: undefined });
+        setIsPublicView(false);
+        setIsRefreshing(false);
+        showToast(
+          `Email ${cleanEmail} sedang login di outlet ${lockRes.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`,
+          'error'
+        );
+        return;
+      }
+
       // Check for local instant backup & unsaved draft isolated per outletId
       const localBackupKey = `BARN_LOCAL_BACKUP_${outletKey}`;
       const outletDraftKey = `BARN_OUTLET_DRAFT_${outletKey}`;
@@ -1976,10 +1994,23 @@ const App: React.FC = () => {
     if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
     try {
+      const emailToRelease =
+        user.email ||
+        safeStorage.getItem('BARN_USER_SESSION') ||
+        safeStorage.getItem('MANUAL_USER_EMAIL') ||
+        '';
+
       if (flushPendingSyncRef.current) {
         await Promise.race([
           flushPendingSyncRef.current().catch(() => {}),
           new Promise(resolve => setTimeout(resolve, 1500))
+        ]);
+      }
+
+      if (emailToRelease) {
+        await Promise.race([
+          releaseEmailSessionLock(emailToRelease).catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 800))
         ]);
       }
 
@@ -2018,9 +2049,9 @@ const App: React.FC = () => {
         isLoggingOutRef.current = false;
       }, 800);
     }
-  }, [showToast]);
+  }, [user.email, showToast]);
 
-  // Auto-logout if there is no user activity for 10 minutes
+  // Auto-logout if there is no user activity for 10 minutes + refresh session lock only on real activity
   useEffect(() => {
     if (!user.isLoggedIn) return;
 
@@ -2028,6 +2059,7 @@ const App: React.FC = () => {
     lastActivityRef.current = initialNow;
     safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(initialNow));
     let lastStoragePersist = initialNow;
+    let lastLockHeartbeat = initialNow;
 
     const checkInactivity = (): boolean => {
       if (isLoggingOutRef.current) return true;
@@ -2051,6 +2083,10 @@ const App: React.FC = () => {
       if (now - lastStoragePersist >= 5000) {
         lastStoragePersist = now;
         safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(now));
+      }
+      if (user.email && now - lastLockHeartbeat >= 120000) {
+        lastLockHeartbeat = now;
+        refreshEmailSessionLock(user.email, user.selectedOutlet || 'OUTLET', now).catch(() => {});
       }
     };
 
@@ -2089,7 +2125,7 @@ const App: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
       clearInterval(intervalId);
     };
-  }, [user.isLoggedIn, handleLogout]);
+  }, [user.isLoggedIn, user.email, user.selectedOutlet, handleLogout]);
 
   const handleShare = () => {
     // Shared App URL from runtime context
