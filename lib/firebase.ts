@@ -8,21 +8,12 @@ import {
   memoryLocalCache 
 } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
-
-const firebaseConfig = {
-  apiKey: "AIzaSyDRb6zMxT9YvBs0ogDupOzaqT4XuqOc-Qk",
-  authDomain: "christian-project-3cf5c.firebaseapp.com",
-  projectId: "christian-project-3cf5c",
-  storageBucket: "christian-project-3cf5c.firebasestorage.app",
-  messagingSenderId: "701163493751",
-  appId: "1:701163493751:web:83e345b694049db5fde972",
-  measurementId: "G-7K9YKDSNQB"
-};
+import firebaseConfig from "../firebase-applet-config.json";
 
 const app = getApps().length ? getApp() : initializeApp(firebaseConfig);
 
-// Explicitly target the "(default)" Firestore database
-export const FIRESTORE_DATABASE_ID = "(default)";
+// Explicitly target the configured Firestore database
+export const FIRESTORE_DATABASE_ID = firebaseConfig.firestoreDatabaseId || "(default)";
 
 let firestoreDb: any;
 try {
