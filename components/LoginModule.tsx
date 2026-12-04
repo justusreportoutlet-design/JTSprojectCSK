@@ -64,9 +64,16 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
   const [selectedOutlet, setSelectedOutlet] = useState<Outlet | ''>(savedOutlet);
   const [emailInput, setEmailInput] = useState<string>(() => savedEmail || '');
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [inactivityLoggedOut, setInactivityLoggedOut] = useState<boolean>(
+    () => safeStorage.getItem('BARN_INACTIVITY_LOGGED_OUT') === 'true'
+  );
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
+      if (safeStorage.getItem('BARN_INACTIVITY_LOGGED_OUT') === 'true') {
+        setFirebaseUser(null);
+        return;
+      }
       setFirebaseUser(user);
       if (user && user.email) {
         setEmailInput(user.email);
@@ -101,6 +108,9 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
     }
 
     setLoading(true);
+    safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+    safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(Date.now()));
+    setInactivityLoggedOut(false);
 
     try {
       if (!auth.currentUser) {
@@ -126,6 +136,9 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
   const handleGoogleLogin = async () => {
     setLoading(true);
     setNetworkError(false);
+    safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+    safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(Date.now()));
+    setInactivityLoggedOut(false);
     try {
       const provider = new GoogleAuthProvider();
       provider.setCustomParameters({ prompt: 'select_account' });
@@ -192,6 +205,8 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
     safeStorage.removeItem('MANUAL_USER_EMAIL');
     safeStorage.removeItem('BARN_SELECTED_OUTLET');
     safeStorage.removeItem('BARN_USER_SESSION');
+    safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+    setInactivityLoggedOut(false);
     setFirebaseUser(null);
     setEmailInput('');
     setSelectedOutlet('');
@@ -256,6 +271,16 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
             <p className="text-indigo-400 text-[8px] sm:text-[9px] font-black uppercase tracking-[0.4em]">SUPPORT BY CHRISTIAN</p>
           </div>
         </div>
+
+        {/* Inactivity Auto-Logout Banner */}
+        {inactivityLoggedOut && (
+          <div className="mb-4 p-3.5 bg-amber-500/15 border border-amber-500/30 rounded-2xl flex items-start gap-2.5 text-left">
+            <i className="fas fa-clock text-amber-400 text-sm mt-0.5 flex-shrink-0"></i>
+            <p className="text-amber-200 text-xs leading-relaxed font-semibold">
+              Anda keluar otomatis karena tidak ada aktivitas selama 10 menit. Silakan pilih outlet dan login kembali dengan email Anda.
+            </p>
+          </div>
+        )}
 
         {/* Active Session Badge if detected */}
         {activeSessionEmail && (

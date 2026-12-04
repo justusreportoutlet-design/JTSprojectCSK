@@ -41,6 +41,8 @@ import DailyReminderPopup from './components/DailyReminderPopup';
 import { OutletControlModal } from './components/OutletControlModal';
 import VoidBillModule from './components/VoidBillModule';
 
+const INACTIVITY_TIMEOUT_MS = 10 * 60 * 1000; // 10 menit
+
 const sortStaffList = (a: any, b: any) => {
   if (a.status === 'ACTIVE' && b.status !== 'ACTIVE') return -1;
   if (a.status !== 'ACTIVE' && b.status === 'ACTIVE') return 1;
@@ -187,8 +189,8 @@ const App: React.FC = () => {
 
   const [activeModule, setActiveModule] = useState<ModuleType>(() => {
     const saved = safeStorage.getItem('BARN_ACTIVE_MODULE');
-    if (saved === 'PROJECT_REPORT') return ModuleType.DASHBOARD;
-    return (saved as ModuleType) || ModuleType.REGIONAL_REPORT;
+    if (saved === 'PROJECT_REPORT' || saved === ModuleType.REGIONAL_REPORT) return ModuleType.DASHBOARD;
+    return (saved as ModuleType) || ModuleType.DASHBOARD;
   });
   const [activeRMTab, setActiveRMTab] = useState<any>(() => {
     return safeStorage.getItem('BARN_ACTIVE_RM_TAB') || 'REVENUE_MTD';
@@ -241,6 +243,7 @@ const App: React.FC = () => {
   const maxDailyInputLimitRef = useRef<number>(2500);
   const flushPendingSyncRef = useRef<(() => Promise<boolean>) | null>(null);
   const isLoggingOutRef = useRef(false);
+  const lastActivityRef = useRef<number>(Date.now());
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
   const selectedOutletRef = useRef<Outlet | undefined>(undefined);
   useEffect(() => {
@@ -306,8 +309,10 @@ const App: React.FC = () => {
 
   // Save state to localStorage on changes
   useEffect(() => {
-    safeStorage.setItem('BARN_ACTIVE_MODULE', activeModule);
-  }, [activeModule]);
+    if (user.isLoggedIn) {
+      safeStorage.setItem('BARN_ACTIVE_MODULE', activeModule);
+    }
+  }, [activeModule, user.isLoggedIn]);
 
   useEffect(() => {
     safeStorage.setItem('BARN_ACTIVE_RM_TAB', activeRMTab);
@@ -394,13 +399,31 @@ const App: React.FC = () => {
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!isMounted || isLoggingOutRef.current) return;
 
+      const lastActivityRaw = safeStorage.getItem('BARN_LAST_ACTIVITY_AT');
+      const lastActivityTs = lastActivityRaw ? parseInt(lastActivityRaw, 10) : 0;
+      const isSessionExpired =
+        safeStorage.getItem('BARN_INACTIVITY_LOGGED_OUT') === 'true' ||
+        (lastActivityTs > 0 && Date.now() - lastActivityTs >= INACTIVITY_TIMEOUT_MS);
+
+      if (isSessionExpired) {
+        safeStorage.removeItem('BARN_USER_SESSION');
+        safeStorage.removeItem('MANUAL_USER_EMAIL');
+        safeStorage.removeItem('BARN_SELECTED_OUTLET');
+        safeStorage.removeItem('BARN_LAST_ACTIVITY_AT');
+        safeStorage.removeItem('BARN_ACTIVE_MODULE');
+        signOut(auth).catch(() => {});
+        setUser({ email: '', isLoggedIn: false });
+        setIsAuthReady(true);
+        return;
+      }
+
       const manualEmail = safeStorage.getItem('MANUAL_USER_EMAIL') || safeStorage.getItem('BARN_USER_SESSION') || '';
       const resolvedEmail = (firebaseUser && firebaseUser.email) || (firebaseUser && firebaseUser.isAnonymous ? manualEmail : null) || (manualEmail || null);
 
       if (resolvedEmail && !isLoggingOutRef.current) {
         const savedOutlet = safeStorage.getItem('BARN_SELECTED_OUTLET') as Outlet;
         if (savedOutlet && !isOutletInactive(savedOutlet) && !isLoggingOutRef.current) {
-          handleLogin(resolvedEmail, savedOutlet);
+          handleLogin(resolvedEmail, savedOutlet, false);
         } else {
           if (savedOutlet && isOutletInactive(savedOutlet)) {
             safeStorage.removeItem('BARN_SELECTED_OUTLET');
@@ -1092,10 +1115,20 @@ const App: React.FC = () => {
     }
   }, [globalData, outletMonthlyData, user.selectedOutlet]);
 
-  const handleLogin = async (email: string, outlet: Outlet) => {
+  const handleLogin = async (email: string, outlet: Outlet, redirectToDashboard: boolean = true) => {
     if (isLoggingOutRef.current) return;
     isHydrated.current = false;
     setIsRefreshing(true);
+
+    const nowMs = Date.now();
+    lastActivityRef.current = nowMs;
+    safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(nowMs));
+    safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+
+    if (redirectToDashboard) {
+      setActiveModule(ModuleType.DASHBOARD);
+      safeStorage.setItem('BARN_ACTIVE_MODULE', ModuleType.DASHBOARD);
+    }
 
     const cleanEmail = (email || '').trim().toLowerCase();
     const outletKey = outlet;
@@ -1266,8 +1299,17 @@ const App: React.FC = () => {
       console.warn('[handleLogin] Notice during login data hydration:', loginError);
     } finally {
       if (isLoggingOutRef.current) return;
+      const loginTs = Date.now();
+      lastActivityRef.current = loginTs;
+      safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(loginTs));
+      safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+
       setUser({ email: cleanEmail, isLoggedIn: true, selectedOutlet: outletKey });
       setIsPublicView(false);
+      if (redirectToDashboard) {
+        setActiveModule(ModuleType.DASHBOARD);
+        safeStorage.setItem('BARN_ACTIVE_MODULE', ModuleType.DASHBOARD);
+      }
       safeStorage.setItem('BARN_USER_SESSION', cleanEmail);
       safeStorage.setItem('MANUAL_USER_EMAIL', cleanEmail);
       safeStorage.setItem('BARN_SELECTED_OUTLET', outletKey);
@@ -2076,22 +2118,44 @@ const App: React.FC = () => {
     }
   };
 
-  const handleLogout = async () => {
+  const handleLogout = useCallback(async (reason: 'manual' | 'inactivity' = 'manual') => {
+    if (isLoggingOutRef.current) return;
     isLoggingOutRef.current = true;
     try {
-      // 1. Immediately wipe all user session tokens & chosen outlet from storage
+      if (flushPendingSyncRef.current) {
+        await Promise.race([
+          flushPendingSyncRef.current().catch(() => {}),
+          new Promise(resolve => setTimeout(resolve, 1500))
+        ]);
+      }
+
+      // 1. Complete Firebase sign-out first (with short timeout) so LoginModule does not see stale auth.currentUser
+      await Promise.race([
+        signOut(auth).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 600))
+      ]);
+
+      // 2. Wipe all user session tokens & chosen outlet from storage
       safeStorage.removeItem('BARN_USER_SESSION');
       safeStorage.removeItem('MANUAL_USER_EMAIL');
       safeStorage.removeItem('BARN_SELECTED_OUTLET');
+      safeStorage.removeItem('BARN_LAST_ACTIVITY_AT');
+      safeStorage.removeItem('BARN_ACTIVE_MODULE');
+      if (reason === 'inactivity') {
+        safeStorage.setItem('BARN_INACTIVITY_LOGGED_OUT', 'true');
+      } else {
+        safeStorage.removeItem('BARN_INACTIVITY_LOGGED_OUT');
+      }
 
-      // 2. Immediately reset state so LoginModule renders cleanly on the very first click
+      // 3. Reset state so LoginModule renders cleanly
       setIsPublicView(false);
       setUser({ email: '', isLoggedIn: false, selectedOutlet: undefined });
       setIsAdmin(false);
       setActiveModule(ModuleType.DASHBOARD);
 
-      // 3. Complete auth sign-out safely
-      await signOut(auth).catch(() => {});
+      if (reason === 'inactivity') {
+        showToast('Sesi berakhir otomatis karena tidak ada aktivitas selama 10 menit. Silakan login kembali dengan email.', 'info');
+      }
     } catch (error) {
       console.error("Logout failed:", error);
     } finally {
@@ -2100,7 +2164,78 @@ const App: React.FC = () => {
         isLoggingOutRef.current = false;
       }, 800);
     }
-  };
+  }, [showToast]);
+
+  // Auto-logout if there is no user activity for 10 minutes
+  useEffect(() => {
+    if (!user.isLoggedIn) return;
+
+    const initialNow = Date.now();
+    lastActivityRef.current = initialNow;
+    safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(initialNow));
+    let lastStoragePersist = initialNow;
+
+    const checkInactivity = (): boolean => {
+      if (isLoggingOutRef.current) return true;
+      const storedTs = safeStorage.getItem('BARN_LAST_ACTIVITY_AT');
+      const parsedStored = storedTs ? parseInt(storedTs, 10) : 0;
+      const effectiveLast = parsedStored > 0
+        ? Math.max(lastActivityRef.current, parsedStored)
+        : lastActivityRef.current;
+
+      if (Date.now() - effectiveLast >= INACTIVITY_TIMEOUT_MS) {
+        handleLogout('inactivity');
+        return true;
+      }
+      return false;
+    };
+
+    const recordActivity = () => {
+      if (checkInactivity()) return;
+      const now = Date.now();
+      lastActivityRef.current = now;
+      if (now - lastStoragePersist >= 5000) {
+        lastStoragePersist = now;
+        safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(now));
+      }
+    };
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      checkInactivity();
+    };
+
+    const events: (keyof WindowEventMap)[] = [
+      'mousemove',
+      'mousedown',
+      'keydown',
+      'touchstart',
+      'touchmove',
+      'scroll',
+      'click',
+      'wheel',
+      'input'
+    ];
+
+    events.forEach(evt => {
+      window.addEventListener(evt, recordActivity, { passive: true, capture: true });
+    });
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    const intervalId = setInterval(() => {
+      checkInactivity();
+    }, 5000);
+
+    return () => {
+      events.forEach(evt => {
+        window.removeEventListener(evt, recordActivity, true);
+      });
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+      clearInterval(intervalId);
+    };
+  }, [user.isLoggedIn, handleLogout]);
 
   const handleShare = () => {
     // Shared App URL from runtime context
@@ -2200,7 +2335,7 @@ const App: React.FC = () => {
   if (!user.isLoggedIn && !isPublicView) {
     return (
       <LoginModule 
-        onLogin={handleLogin} 
+        onLogin={(email, outlet) => handleLogin(email, outlet, true)} 
         onPublicView={(type) => {
           setIsPublicView(true);
           const targetModule = type || ModuleType.REGIONAL_REPORT;
@@ -2534,12 +2669,12 @@ const App: React.FC = () => {
             onRefresh={async () => {
               if (user.selectedOutlet) {
                 await forceSync();
-                handleLogin(user.email, user.selectedOutlet!);
+                handleLogin(user.email, user.selectedOutlet!, false);
               }
             }}
             onForceSync={forceSync}
             onAdminToggle={toggleAdminMode}
-            onLogout={handleLogout}
+            onLogout={() => handleLogout('manual')}
             onShare={handleShare}
             onModuleSelect={handleModuleSelect}
             activeModule={activeModule}
