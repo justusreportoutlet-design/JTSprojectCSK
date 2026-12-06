@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useMemo } from 'react';
 import { SyncStatus, Notification, ModuleType } from '../types';
 import { motion, AnimatePresence } from 'motion/react';
 
@@ -60,22 +60,44 @@ const Header: React.FC<Props> = ({
     { type: ModuleType.REGIONAL_REPORT_SERVICE, label: 'Regional', icon: 'fa-globe-asia', color: 'text-purple-400' },
   ];
 
+  const dedupedNotifications = useMemo(() => {
+    const seen = new Set<string>();
+    const sorted = [...(notifications || [])].sort((a, b) => {
+      const ta = Date.parse(a?.timestamp || '') || 0;
+      const tb = Date.parse(b?.timestamp || '') || 0;
+      return tb - ta;
+    });
+    const result: Notification[] = [];
+    sorted.forEach((n) => {
+      if (!n) return;
+      const outletKey = (n.outlet || '').trim().toUpperCase();
+      const msgKey = (n.message || '').trim().toLowerCase();
+      const dedupKey = `${outletKey}::${msgKey}`;
+      if (seen.has(dedupKey)) return;
+      seen.add(dedupKey);
+      result.push(n);
+    });
+    return result;
+  }, [notifications]);
+
+  const currentUserEmail = (user.email || '').trim().toLowerCase();
+
   useEffect(() => {
-    if (notifications.length > 0) {
+    if (dedupedNotifications.length > 0) {
       setHasNewNotif(true);
       const timer = setTimeout(() => setHasNewNotif(false), 10000);
       return () => clearTimeout(timer);
     }
-  }, [notifications.length]);
+  }, [dedupedNotifications.length]);
 
   useEffect(() => {
-    if (notifications.length > 1) {
+    if (dedupedNotifications.length > 1) {
       const timer = setInterval(() => {
-        setCurrentNotifIndex(prev => (prev + 1) % notifications.length);
+        setCurrentNotifIndex(prev => (prev + 1) % dedupedNotifications.length);
       }, 5000);
       return () => clearInterval(timer);
     }
-  }, [notifications.length]);
+  }, [dedupedNotifications.length]);
 
   const months = [
     "Januari", "Februari", "Maret", "April", "Mei", "Juni",
@@ -142,21 +164,34 @@ const Header: React.FC<Props> = ({
                 </button>
               </div>
               <div className="max-h-64 overflow-y-auto custom-scrollbar">
-                {notifications.length === 0 ? (
+                {dedupedNotifications.length === 0 ? (
                   <div className="p-8 text-center text-[10px] text-slate-500 font-bold uppercase">No updates yet</div>
                 ) : (
-                  notifications.map((n) => (
-                    <div key={n.id} className="p-3 border-b border-white/5 hover:bg-white/5 transition-colors">
-                      <div className="flex items-center justify-between mb-1">
-                        <span className="text-[8px] font-black text-indigo-300 uppercase">[{n.outlet}]</span>
-                        <span className="text-[7px] text-slate-500">{new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                  dedupedNotifications.map((n) => {
+                    const notifEmail = (n.user || '').trim().toLowerCase();
+                    const isSelf = Boolean(
+                      currentUserEmail &&
+                      notifEmail &&
+                      (notifEmail.includes('@')
+                        ? notifEmail === currentUserEmail
+                        : notifEmail === currentUserEmail.split('@')[0])
+                    );
+                    const displayUser = isSelf
+                      ? 'Anda'
+                      : ((n.user || '').split('@')[0] || n.user || 'User');
+                    return (
+                      <div key={n.id} className="p-3 border-b border-white/5 hover:bg-white/5 transition-colors">
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="text-[8px] font-black text-indigo-300 uppercase">[{n.outlet}]</span>
+                          <span className="text-[7px] text-slate-500">{new Date(n.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
+                        </div>
+                        <p className="text-[9px] text-white font-medium leading-tight">
+                          <span className={`font-black mr-1 ${isSelf ? 'text-emerald-400' : 'text-indigo-400'}`}>{displayUser}</span>
+                          {n.message}
+                        </p>
                       </div>
-                      <p className="text-[9px] text-white font-medium leading-tight">
-                        <span className="font-black text-indigo-400 mr-1">{(n.user || '').split('@')[0]}</span>
-                        {n.message}
-                      </p>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             </motion.div>

@@ -21,7 +21,7 @@ import { auth, db } from "../firebase";
 import { safeStorage } from "../lib/safeStorage";
 
 import { Notification, Outlet } from "../types";
-import { OUTLETS } from "../constants";
+import { OUTLETS, normalizeOutletKey, getActiveOutletNames } from "../constants";
 
 export enum OperationType {
   CREATE = 'create',
@@ -56,39 +56,63 @@ const GLOBAL_DOC_ID = "global_data";
 const GLOBAL_REPORTS_ID = "global_reports";
 const NOTIFICATIONS_COLLECTION = "notifications";
 
-// Helper to remove undefined values recursively
-function cleanData(obj: any): any {
+// Helper to remove undefined values, nested arrays, and invalid numbers recursively for Firestore safety
+function cleanData(obj: any, depth: number = 0): any {
+  if (depth > 18) return undefined;
+  if (obj === undefined) return undefined;
+  if (obj === null) return null;
+  if (typeof obj === 'number') {
+    return Number.isFinite(obj) ? obj : 0;
+  }
+  if (typeof obj === 'boolean' || typeof obj === 'string') {
+    return obj;
+  }
+  if (obj instanceof Date) {
+    return Number.isNaN(obj.getTime()) ? null : obj.toISOString();
+  }
   if (Array.isArray(obj)) {
-    return obj.map(v => cleanData(v));
-  } else if (obj !== null && typeof obj === 'object') {
-    // Skip cleaning for Firestore special objects or common sentinel values
+    const cleanedItems: any[] = [];
+    for (let i = 0; i < obj.length; i++) {
+      const cleanedItem = cleanData(obj[i], depth + 1);
+      if (cleanedItem === undefined) continue;
+      // Firestore rejects nested arrays directly inside arrays
+      if (Array.isArray(cleanedItem)) {
+        cleanedItems.push(
+          Object.fromEntries(cleanedItem.map((sub, idx) => [String(idx), sub]))
+        );
+      } else {
+        cleanedItems.push(cleanedItem);
+      }
+    }
+    return cleanedItems;
+  }
+  if (typeof obj === 'object') {
     if (obj instanceof Timestamp) return obj;
-    
-    // Check for FieldValue (serverTimestamp, arrayUnion, etc)
-    // FieldValue instances in JS SDK v9+ often have a specific internal structure 
-    // or constructor name. 'FieldValueImpl' is common in some builds.
-    // Also check for _methodName which is used by sentinels.
+
     const constructorName = obj.constructor ? obj.constructor.name : '';
     if (
-      constructorName.includes('FieldValue') || 
-      obj._methodName || 
+      constructorName.includes('FieldValue') ||
+      obj._methodName ||
       obj.type === 'serverTimestamp' ||
       (obj._delegate && typeof obj._delegate === 'object')
     ) {
       return obj;
     }
 
-    // Only clean plain objects to avoid breaking custom class instances
     const isPlain = obj.constructor === Object || Object.getPrototypeOf(obj) === null;
-    if (!isPlain) return obj;
+    if (!isPlain) return undefined;
 
-    return Object.fromEntries(
-      Object.entries(obj)
-        .filter(([_, v]) => v !== undefined)
-        .map(([k, v]) => [k, cleanData(v)])
-    );
+    const result: Record<string, any> = {};
+    Object.entries(obj).forEach(([k, v]) => {
+      if (!k) return;
+      const cleanedVal = cleanData(v, depth + 1);
+      if (cleanedVal !== undefined) {
+        result[k] = cleanedVal;
+      }
+    });
+    return result;
   }
-  return obj;
+  return undefined;
 }
 
 export function toTimestampMs(val: any): number {
@@ -201,20 +225,42 @@ async function pruneOldNotifications(maxKeep: number = 50): Promise<void> {
   }
 }
 
+const NOTIF_DEDUP_WINDOW_MS = 2 * 60 * 1000;
+const recentNotificationWriteCache: Record<string, number> = {};
+
+function shouldSkipDuplicateNotification(outlet: string, message: string): boolean {
+  const outletKey = normalizeOutletKey(outlet) || (outlet || '').trim().toUpperCase();
+  const msgKey = (message || '').trim().toLowerCase();
+  const key = `${outletKey}::${msgKey}`;
+  const now = Date.now();
+  const last = recentNotificationWriteCache[key] || 0;
+  if (now - last < NOTIF_DEDUP_WINDOW_MS) {
+    return true;
+  }
+  recentNotificationWriteCache[key] = now;
+  return false;
+}
+
 export async function pushNotification(user: string, outlet: Outlet, message: string): Promise<boolean> {
   if (!checkQuota()) return false;
+  const safeUser = (user || 'user').trim().toLowerCase().slice(0, 128) || 'user';
+  const safeOutlet = (outlet || 'OUTLET').trim().slice(0, 128) || 'OUTLET';
+  const safeMessage = (message || '').trim().slice(0, 2048);
+  if (!safeMessage) return false;
+  if (shouldSkipDuplicateNotification(safeOutlet, safeMessage)) return true;
+
   try {
     const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
     await addDoc(notifRef, {
-      user,
-      outlet,
-      message,
+      user: safeUser,
+      outlet: safeOutlet,
+      message: safeMessage,
       timestamp: serverTimestamp()
     });
     await pruneOldNotifications(50);
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, NOTIFICATIONS_COLLECTION);
+    console.warn('[CloudSync] Notification write warning:', error);
     return false;
   }
 }
@@ -325,26 +371,43 @@ export function startNotificationListener(onUpdate: (notifications: Notification
     if (!isSubscribed) return;
     try {
       const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
-      const q = query(notifRef, orderBy("timestamp", "desc"), limit(10));
+      const q = query(notifRef, orderBy("timestamp", "desc"), limit(50));
       let snap;
       try {
         snap = await getDocsFromServer(q);
       } catch {
         snap = await getDocs(q);
       }
-      const notifs: Notification[] = [];
+      const rawNotifs: Array<Notification & { _ts: number }> = [];
       snap.forEach((docSnap) => {
         const data = docSnap.data();
-        notifs.push({
+        const tsMs = toTimestampMs(data.timestamp);
+        rawNotifs.push({
           id: docSnap.id,
           user: data.user,
           outlet: data.outlet,
           message: data.message,
-          timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString())
+          timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString()),
+          _ts: tsMs
         });
       });
+
+      rawNotifs.sort((a, b) => b._ts - a._ts);
+      const seenOutletMsg = new Set<string>();
+      const dedupedNotifs: Notification[] = [];
+      for (const item of rawNotifs) {
+        const outletKey = normalizeOutletKey(item.outlet) || (item.outlet || '').trim().toUpperCase();
+        const msgKey = (item.message || '').trim().toLowerCase();
+        const dedupKey = `${outletKey}::${msgKey}`;
+        if (seenOutletMsg.has(dedupKey)) continue;
+        seenOutletMsg.add(dedupKey);
+        const { _ts: _ignored, ...cleanNotif } = item;
+        dedupedNotifs.push(cleanNotif);
+        if (dedupedNotifs.length >= 25) break;
+      }
+
       if (isSubscribed) {
-        onUpdate(notifs);
+        onUpdate(dedupedNotifs);
       }
     } catch {
       // Ignore one-shot notification fetch errors
@@ -484,8 +547,31 @@ export function unpackOutletDocument(docData: any): any {
     }
   }
 
-  const rootDailyAttendance: Record<string, any[]> = (docData.dailyAttendance && typeof docData.dailyAttendance === 'object') ? docData.dailyAttendance : {};
-  const rootDailyExternalAudit: Record<string, any[]> = (docData.dailyExternalAudit && typeof docData.dailyExternalAudit === 'object') ? docData.dailyExternalAudit : {};
+  const pickFallbackObject = (rootVal: any, key: string): Record<string, any> => {
+    if (rootVal && typeof rootVal === 'object' && !Array.isArray(rootVal) && Object.keys(rootVal).length > 0) {
+      return rootVal;
+    }
+    const mergedObj: Record<string, any> = (rootVal && typeof rootVal === 'object' && !Array.isArray(rootVal)) ? { ...rootVal } : {};
+    for (let m = 0; m < 12; m++) {
+      const mVal = monthlyData[m.toString()]?.[key];
+      if (mVal && typeof mVal === 'object' && !Array.isArray(mVal)) {
+        Object.assign(mergedObj, mVal);
+      }
+    }
+    return mergedObj;
+  };
+
+  const pickFallbackArray = (rootVal: any, key: string): any[] => {
+    if (Array.isArray(rootVal) && rootVal.length > 0) return rootVal;
+    for (let m = 11; m >= 0; m--) {
+      const mArr = monthlyData[m.toString()]?.[key];
+      if (Array.isArray(mArr) && mArr.length > 0) return mArr;
+    }
+    return Array.isArray(rootVal) ? rootVal : [];
+  };
+
+  const rootDailyAttendance: Record<string, any[]> = pickFallbackObject(docData.dailyAttendance, 'dailyAttendance');
+  const rootDailyExternalAudit: Record<string, any[]> = pickFallbackObject(docData.dailyExternalAudit, 'dailyExternalAudit');
   
   // Consolidate dailyCPA across root and all 12 months
   const combinedDailyCPA: Record<string, any[]> = {
@@ -535,14 +621,14 @@ export function unpackOutletDocument(docData: any): any {
     }
   }
 
-  const rootGuestComplaints: any[] = Array.isArray(docData.guestComplaints) ? docData.guestComplaints : [];
-  const rootAffiliateHistory: any[] = Array.isArray(docData.affiliateHistory) ? docData.affiliateHistory : [];
+  const rootGuestComplaints: any[] = pickFallbackArray(docData.guestComplaints, 'guestComplaints');
+  const rootAffiliateHistory: any[] = pickFallbackArray(docData.affiliateHistory, 'affiliateHistory');
 
-  const rootLogisticItems: any[] = Array.isArray(docData.logisticItems) ? docData.logisticItems : [];
-  const rootDailyLogisticRecords: Record<string, any> = (docData.dailyLogisticRecords && typeof docData.dailyLogisticRecords === 'object') ? docData.dailyLogisticRecords : {};
-  const rootPeminjamanRecords: any[] = Array.isArray(docData.peminjamanRecords) ? docData.peminjamanRecords : [];
-  const rootLogisticBeginningStocks: Record<string, any> = (docData.logisticBeginningStocks && typeof docData.logisticBeginningStocks === 'object') ? docData.logisticBeginningStocks : {};
-  const rootLogisticPeriodPrices: Record<string, any> = (docData.logisticPeriodPrices && typeof docData.logisticPeriodPrices === 'object') ? docData.logisticPeriodPrices : {};
+  const rootLogisticItems: any[] = pickFallbackArray(docData.logisticItems, 'logisticItems');
+  const rootDailyLogisticRecords: Record<string, any> = pickFallbackObject(docData.dailyLogisticRecords, 'dailyLogisticRecords');
+  const rootPeminjamanRecords: any[] = pickFallbackArray(docData.peminjamanRecords, 'peminjamanRecords');
+  const rootLogisticBeginningStocks: Record<string, any> = pickFallbackObject(docData.logisticBeginningStocks, 'logisticBeginningStocks');
+  const rootLogisticPeriodPrices: Record<string, any> = pickFallbackObject(docData.logisticPeriodPrices, 'logisticPeriodPrices');
 
   const filledMonthlyData: any = {};
   for (let m = 0; m < 12; m++) {
@@ -664,17 +750,28 @@ const FIRESTORE_MIN_WRITE_INTERVAL_MS = 2000;
 const ALLOWED_DASHBOARD_GLOBALS = [
   'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance',
   'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints',
-  'affiliateHistory', 'manpowerData', 'logisticItems', 'peminjamanRecords',
-  'logisticBeginningStocks', 'logisticPeriodPrices', 'monthlyCogsData',
+  'affiliateHistory', 'manpowerData', 'logisticItems', 'dailyLogisticRecords',
+  'peminjamanRecords', 'logisticBeginningStocks', 'logisticPeriodPrices', 'monthlyCogsData',
   'customSuppliers', 'promoSettings', 'bankingPromos', 'dailyStrategy',
   'dailyVoidBills', 'dailyComplimentaryLedger', 'dailyGuestSatisfaction',
-  'dailyCityLedger', 'dailyGasLedger', 'dailyChemicalLedger', 'dailyCommodityLedger',
-  'dailyMainStoreLedger', 'dailyMainKitchenLedger', 'dailyCashLedger',
+  'dailyGuestSuppliesLedger', 'dailyCityLedger', 'dailyGasLedger', 'dailyChemicalLedger',
+  'dailyCommodityLedger', 'dailyMainStoreLedger', 'dailyMainKitchenLedger', 'dailyCashLedger',
   'dailySukandaLedger', 'dailyTgifLedger', 'dailySaungKubilLedger',
   'dailyEverestLedger', 'dailyIkigaiLedger', 'dailyPanfilaLedger',
-  'dailyKebunkuLedger', 'dailyTargets', 'dailySales', 'dailyRecording',
+  'dailyKebunkuLedger', 'dailyThirdPartyLedger', 'dailyBreakTime',
+  'dailyTargets', 'dailySales', 'dailyRecording', 'sales',
   'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
 ] as const;
+
+const HEAVY_ROOT_ONLY_MIRRORS = new Set([
+  'staffList',
+  'leaveRecords',
+  'logisticItems',
+  'peminjamanRecords',
+  'guestComplaints',
+  'affiliateHistory',
+  'customSuppliers'
+]);
 
 const DASHBOARD_LIST_GLOBALS = new Set([
   'staffList',
@@ -731,6 +828,9 @@ async function executeFirestoreWrite(
     const outletRef = doc(db, COLLECTION_NAME, outletId);
     const safeEmail = (email || 'outlet-sync').trim().toLowerCase().slice(0, 128) || 'outlet-sync';
     const completeMonthsToMerge: Record<string, any> = {};
+    const promotedRootGlobals: Record<string, any> = {
+      ...(extraGlobalToSave && typeof extraGlobalToSave === 'object' ? extraGlobalToSave : {})
+    };
     const flatUpdates: Record<string, any> = {
       updatedAt: serverTimestamp(),
       lastUpdatedBy: safeEmail,
@@ -741,12 +841,27 @@ async function executeFirestoreWrite(
     Object.entries(dataToSave).forEach(([monthIdx, monthData]) => {
       const mNum = parseInt(monthIdx, 10);
       if (isNaN(mNum) || mNum < 0 || mNum > 11 || !monthData || typeof monthData !== 'object') return;
-      const { monthlyData: _ignored, ...cleanMonth } = cleanData(monthData);
-      completeMonthsToMerge[monthIdx] = cleanMonth;
+      const cleanedMonthRaw = cleanData(monthData) || {};
+      const { monthlyData: _ignored, ...cleanMonthAll } = cleanedMonthRaw;
+
+      // Strip giant root-only arrays from per-month payload to prevent 1MB doc blowup
+      // and promote non-empty values to root so unpackOutletDocument always preserves them.
+      const compactMonth: Record<string, any> = {};
+      Object.entries(cleanMonthAll).forEach(([fKey, fVal]) => {
+        if (fVal === undefined) return;
+        if (HEAVY_ROOT_ONLY_MIRRORS.has(fKey)) {
+          if (promotedRootGlobals[fKey] === undefined && isNonEmptyFeatureValue(fVal)) {
+            promotedRootGlobals[fKey] = fVal;
+          }
+          return;
+        }
+        compactMonth[fKey] = fVal;
+      });
+      completeMonthsToMerge[monthIdx] = compactMonth;
 
       const oldMonth = oldDataToCompare?.[monthIdx];
       if (oldMonth && typeof oldMonth === 'object') {
-        Object.entries(cleanMonth).forEach(([fKey, fVal]) => {
+        Object.entries(compactMonth).forEach(([fKey, fVal]) => {
           if (fVal === undefined) return;
           if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
           const oldFVal = oldMonth[fKey];
@@ -779,10 +894,9 @@ async function executeFirestoreWrite(
           hasData = true;
         });
       } else {
-        Object.entries(cleanMonth).forEach(([fKey, fVal]) => {
+        Object.entries(compactMonth).forEach(([fKey, fVal]) => {
           if (fVal === undefined) return;
           if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
-          // If App.tsx had no prior snapshot for this month, skip empty defaults so concurrent data on server isn't cleared
           if (hasOldDataSnapshot && !isNonEmptyFeatureValue(fVal)) return;
           flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
           hasData = true;
@@ -790,9 +904,9 @@ async function executeFirestoreWrite(
       }
     });
 
-    if (extraGlobalToSave && typeof extraGlobalToSave === 'object') {
+    if (Object.keys(promotedRootGlobals).length > 0) {
       ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
-        const sanitized = sanitizeGlobalField(gKey, extraGlobalToSave[gKey]);
+        const sanitized = sanitizeGlobalField(gKey, promotedRootGlobals[gKey]);
         if (sanitized !== undefined) {
           flatUpdates[gKey] = sanitized;
           hasData = true;
@@ -802,6 +916,45 @@ async function executeFirestoreWrite(
 
     if (!hasData) return true;
 
+    const buildSafeMergePayload = (stripHeavyFromMonths: boolean): Record<string, any> => {
+      const safeMonthly: Record<string, any> = {};
+      Object.entries(completeMonthsToMerge).forEach(([mKey, mObj]) => {
+        if (!mObj || typeof mObj !== 'object') return;
+        if (!stripHeavyFromMonths) {
+          safeMonthly[mKey] = mObj;
+          return;
+        }
+        const trimmed: Record<string, any> = {};
+        Object.entries(mObj).forEach(([k, v]) => {
+          if (
+            HEAVY_ROOT_ONLY_MIRRORS.has(k) ||
+            k === 'dailyLogisticRecords' ||
+            k === 'logisticBeginningStocks' ||
+            k === 'logisticPeriodPrices' ||
+            k === 'manpowerData'
+          ) {
+            return;
+          }
+          trimmed[k] = v;
+        });
+        safeMonthly[mKey] = trimmed;
+      });
+
+      const initialPayload: Record<string, any> = {
+        updatedAt: serverTimestamp(),
+        lastUpdatedBy: safeEmail,
+        isDeleted: false,
+        monthlyData: safeMonthly
+      };
+      ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
+        const sanitized = sanitizeGlobalField(gKey, promotedRootGlobals[gKey]);
+        if (sanitized !== undefined) {
+          initialPayload[gKey] = sanitized;
+        }
+      });
+      return cleanData(initialPayload) || initialPayload;
+    };
+
     try {
       await updateDoc(outletRef, cleanData(flatUpdates));
     } catch (updateErr: any) {
@@ -809,21 +962,15 @@ async function executeFirestoreWrite(
       const errMsg = String(updateErr?.message || '');
       const isNotFound = errCode === 'not-found' || errMsg.includes('No document to update');
       if (isNotFound) {
-        const initialPayload: Record<string, any> = {
-          updatedAt: serverTimestamp(),
-          lastUpdatedBy: safeEmail,
-          isDeleted: false,
-          monthlyData: completeMonthsToMerge
-        };
-        if (extraGlobalToSave && typeof extraGlobalToSave === 'object') {
-          ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
-            const sanitized = sanitizeGlobalField(gKey, extraGlobalToSave[gKey]);
-            if (sanitized !== undefined) {
-              initialPayload[gKey] = sanitized;
-            }
-          });
-        }
-        await setDoc(outletRef, cleanData(initialPayload), { merge: true });
+        await setDoc(outletRef, buildSafeMergePayload(false), { merge: true });
+      } else if (
+        errCode === 'invalid-argument' ||
+        errMsg.includes('maximum') ||
+        errMsg.includes('invalid') ||
+        errMsg.includes('Unsupported field value')
+      ) {
+        // Fallback to compacted merge payload if dot-path or size limit rejected updateDoc
+        await setDoc(outletRef, buildSafeMergePayload(true), { merge: true });
       } else {
         throw updateErr;
       }
@@ -845,22 +992,65 @@ async function executeFirestoreWrite(
           : `Menyimpan data outlet ${safeOutlet}`
       ).slice(0, 2048);
 
-      await addDoc(collection(db, NOTIFICATIONS_COLLECTION), {
-        user: safeEmail,
-        outlet: safeOutlet,
-        message: notifMessage,
-        timestamp: serverTimestamp()
-      });
-      await pruneOldNotifications(50);
+      if (!shouldSkipDuplicateNotification(safeOutlet, notifMessage)) {
+        await addDoc(collection(db, NOTIFICATIONS_COLLECTION), {
+          user: safeEmail,
+          outlet: safeOutlet,
+          message: notifMessage,
+          timestamp: serverTimestamp()
+        });
+        await pruneOldNotifications(50);
+      }
     } catch {
       // Do not fail data save if notification write/prune fails
     }
     console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore.`);
     return true;
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `${COLLECTION_NAME}/${outletId}`);
+    console.error(`[CloudSync] Failed writing outlet (${outletId}):`, error);
+    const errorMessage = error instanceof Error ? error.message : String(error);
+    if (errorMessage.includes('resource-exhausted') || errorMessage.includes('Quota exceeded')) {
+      quotaExceeded = true;
+      lastQuotaErrorTime = Date.now();
+    }
     return false;
   }
+}
+
+async function flushOutletPayloadById(outletId: string, serverSyncSuccess: boolean = false): Promise<boolean> {
+  if (pendingFirestoreTimerByOutlet[outletId]) {
+    clearTimeout(pendingFirestoreTimerByOutlet[outletId]);
+    delete pendingFirestoreTimerByOutlet[outletId];
+  }
+  const payloadToExecute = pendingFirestorePayloadByOutlet[outletId];
+  delete pendingFirestorePayloadByOutlet[outletId];
+  const waiters = pendingFirestoreWaitersByOutlet[outletId] || [];
+  delete pendingFirestoreWaitersByOutlet[outletId];
+
+  let ok = true;
+  if (payloadToExecute) {
+    ok = await executeFirestoreWrite(
+      payloadToExecute.email,
+      outletId,
+      payloadToExecute.data,
+      payloadToExecute.extraGlobal,
+      payloadToExecute.oldData,
+      payloadToExecute.hasOldDataSnapshot
+    );
+  }
+
+  const resultOk = ok || (isQuotaExceeded() && serverSyncSuccess);
+  waiters.forEach(resolve => resolve(resultOk));
+  return resultOk;
+}
+
+export async function flushPendingOutletSaves(targetOutletId?: string): Promise<boolean> {
+  const outletIds = targetOutletId
+    ? (pendingFirestorePayloadByOutlet[targetOutletId] || pendingFirestoreTimerByOutlet[targetOutletId] ? [targetOutletId] : [])
+    : Array.from(new Set([...Object.keys(pendingFirestorePayloadByOutlet), ...Object.keys(pendingFirestoreTimerByOutlet)]));
+  if (outletIds.length === 0) return true;
+  const results = await Promise.all(outletIds.map(id => flushOutletPayloadById(id, false).catch(() => false)));
+  return results.every(Boolean);
 }
 
 export async function saveOutletData(
@@ -888,7 +1078,7 @@ export async function saveOutletData(
     console.warn('[ServerSync] Server endpoint notice:', err);
   }
 
-  // 2. Accumulate pending Firestore payload cleanly
+  // 2. Accumulate pending Firestore payload cleanly without losing month fields or earliest baseline
   if (!pendingFirestorePayloadByOutlet[outletId]) {
     pendingFirestorePayloadByOutlet[outletId] = {
       email,
@@ -900,16 +1090,24 @@ export async function saveOutletData(
   }
   const entry = pendingFirestorePayloadByOutlet[outletId];
   entry.email = email;
-  entry.data = {
-    ...entry.data,
-    ...data
-  };
+  if (data && typeof data === 'object') {
+    Object.entries(data).forEach(([mKey, mVal]) => {
+      if (mVal && typeof mVal === 'object' && entry.data[mKey] && typeof entry.data[mKey] === 'object') {
+        entry.data[mKey] = { ...entry.data[mKey], ...mVal };
+      } else {
+        entry.data[mKey] = mVal;
+      }
+    });
+  }
   if (oldData !== undefined) {
     entry.hasOldDataSnapshot = true;
-    entry.oldData = {
-      ...(entry.oldData || {}),
-      ...oldData
-    };
+    if (!entry.oldData) entry.oldData = {};
+    Object.entries(oldData).forEach(([mKey, oldVal]) => {
+      // Preserve earliest unsynced baseline for this month
+      if (entry.oldData![mKey] === undefined) {
+        entry.oldData![mKey] = oldVal;
+      }
+    });
   }
   if (extraGlobal) {
     entry.extraGlobal = {
@@ -918,41 +1116,12 @@ export async function saveOutletData(
     };
   }
 
-  const flushOutletPayload = async (): Promise<boolean> => {
-    const payloadToExecute = pendingFirestorePayloadByOutlet[outletId];
-    delete pendingFirestorePayloadByOutlet[outletId];
-    const waiters = pendingFirestoreWaitersByOutlet[outletId] || [];
-    delete pendingFirestoreWaitersByOutlet[outletId];
-
-    let ok = false;
-    if (payloadToExecute) {
-      ok = await executeFirestoreWrite(
-        payloadToExecute.email,
-        outletId,
-        payloadToExecute.data,
-        payloadToExecute.extraGlobal,
-        payloadToExecute.oldData,
-        payloadToExecute.hasOldDataSnapshot
-      );
-    } else {
-      ok = true;
-    }
-
-    const resultOk = ok || (isQuotaExceeded() && serverSyncSuccess);
-    waiters.forEach(resolve => resolve(resultOk));
-    return resultOk;
-  };
-
   const now = Date.now();
   const lastWrite = lastFirestoreWriteByOutlet[outletId] || 0;
   const timeSinceLast = now - lastWrite;
 
   if (isPriority || timeSinceLast >= FIRESTORE_MIN_WRITE_INTERVAL_MS) {
-    if (pendingFirestoreTimerByOutlet[outletId]) {
-      clearTimeout(pendingFirestoreTimerByOutlet[outletId]);
-      delete pendingFirestoreTimerByOutlet[outletId];
-    }
-    return flushOutletPayload();
+    return flushOutletPayloadById(outletId, serverSyncSuccess);
   }
 
   // Coalesce throttled writes and resolve once the Firestore write actually finishes
@@ -966,11 +1135,7 @@ export async function saveOutletData(
       const delay = Math.max(50, FIRESTORE_MIN_WRITE_INTERVAL_MS - timeSinceLast);
       pendingFirestoreTimerByOutlet[outletId] = setTimeout(() => {
         delete pendingFirestoreTimerByOutlet[outletId];
-        flushOutletPayload().catch(() => {
-          const waiters = pendingFirestoreWaitersByOutlet[outletId] || [];
-          delete pendingFirestoreWaitersByOutlet[outletId];
-          waiters.forEach(r => r(false));
-        });
+        flushOutletPayloadById(outletId, serverSyncSuccess).catch(() => false);
       }, delay);
     }
   });
@@ -1103,7 +1268,10 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
       const colRef = collection(db, COLLECTION_NAME);
       let snap;
       try {
-        snap = await getDocsFromServer(colRef);
+        snap = await Promise.race([
+          getDocsFromServer(colRef),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('getDocsFromServer timeout')), 12000))
+        ]);
       } catch {
         snap = await getDocs(colRef);
       }
@@ -1120,13 +1288,15 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
 
   const [serverOutlets, firestoreOutlets] = await Promise.all([fetchServerAll(), fetchFirestoreAll()]);
 
-  // Helper to resolve canonical key if alias matches OUTLETS
+  // Helper to resolve canonical key across configured active outlets, OUTLETS, and aliases (e.g. SH ALSUT -> SH ALAM SUTERA)
+  const knownOutletNames = Array.from(new Set([...getActiveOutletNames(), ...OUTLETS]));
   const resolveCanonicalId = (rawId: string): string => {
     const trimmed = rawId.trim();
-    const matchedKnown = OUTLETS.find(o => {
+    const normRaw = normalizeOutletKey(trimmed);
+    const matchedKnown = knownOutletNames.find(o => {
       const upO = o.toUpperCase();
       const upRaw = trimmed.toUpperCase();
-      return upO === upRaw || upO === `SH ${upRaw}`;
+      return upO === upRaw || upO === `SH ${upRaw}` || (normRaw && normalizeOutletKey(o) === normRaw);
     });
     return matchedKnown || trimmed;
   };

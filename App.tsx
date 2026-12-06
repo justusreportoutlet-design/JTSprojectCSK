@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
 import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock } from './services/cloudService';
+import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -1194,18 +1194,19 @@ const App: React.FC = () => {
         ...serverRest
       } = cleanCloudSnapshot;
 
+      const activeMonthServerData = (serverRest && serverRest[filters.month]) || {};
       const serverGlobalBase: any = {
-        staffList: sStaffList || INITIAL_STATE.staffList,
-        leaveRecords: sLeaveRecords || INITIAL_STATE.leaveRecords,
-        dailyOvertime: sDailyOvertime || INITIAL_STATE.dailyOvertime,
-        weeklyOvertime: sWeeklyOvertime || (INITIAL_STATE as any).weeklyOvertime || {},
-        dailyAttendance: sDailyAttendance || INITIAL_STATE.dailyAttendance,
-        dailyExternalAudit: sDailyExternalAudit || {},
-        dailyCPA: sDailyCPA || {},
-        dailyGSI: sDailyGSI || INITIAL_STATE.dailyGSI || {},
-        guestComplaints: sGuestComplaints || [],
-        affiliateHistory: sAffiliateHistory || [],
-        manpowerData: sManpowerData || {},
+        staffList: (Array.isArray(sStaffList) && sStaffList.length > 0) ? sStaffList : (activeMonthServerData.staffList || INITIAL_STATE.staffList),
+        leaveRecords: (Array.isArray(sLeaveRecords) && sLeaveRecords.length > 0) ? sLeaveRecords : (activeMonthServerData.leaveRecords || INITIAL_STATE.leaveRecords),
+        dailyOvertime: { ...(sDailyOvertime || INITIAL_STATE.dailyOvertime), ...(activeMonthServerData.dailyOvertime || {}) },
+        weeklyOvertime: { ...(sWeeklyOvertime || (INITIAL_STATE as any).weeklyOvertime || {}), ...(activeMonthServerData.weeklyOvertime || {}) },
+        dailyAttendance: { ...(sDailyAttendance || INITIAL_STATE.dailyAttendance), ...(activeMonthServerData.dailyAttendance || {}) },
+        dailyExternalAudit: { ...(sDailyExternalAudit || {}), ...(activeMonthServerData.dailyExternalAudit || {}) },
+        dailyCPA: { ...(sDailyCPA || {}), ...(activeMonthServerData.dailyCPA || {}) },
+        dailyGSI: { ...(sDailyGSI || INITIAL_STATE.dailyGSI || {}), ...(activeMonthServerData.dailyGSI || {}) },
+        guestComplaints: sGuestComplaints || activeMonthServerData.guestComplaints || [],
+        affiliateHistory: sAffiliateHistory || activeMonthServerData.affiliateHistory || [],
+        manpowerData: { ...(sManpowerData || {}), ...(activeMonthServerData.manpowerData || {}) },
         customSuppliers: sCustomSuppliers || getStoredCustomSuppliers()
       };
 
@@ -1217,6 +1218,8 @@ const App: React.FC = () => {
 
       const nextOutletHashes: Record<string, string> = {};
       Object.keys(serverRest || {}).forEach(monthKey => {
+        const mNum = parseInt(monthKey, 10);
+        if (isNaN(mNum) || mNum < 0 || mNum > 11) return;
         nextOutletHashes[monthKey] = JSON.stringify(serverRest[monthKey]);
       });
 
@@ -1413,11 +1416,20 @@ const App: React.FC = () => {
       }
     });
     
-    const [gSuccess, oSuccess] = await Promise.all([
-      saveGlobalData(user.email, globalToSync, oldGlobalData),
-      saveOutletData(user.email, user.selectedOutlet!, outletMonthlyData, oldOutletData, extraOutletGlobals, true)
-    ]);
-    
+    let gSuccess = false;
+    let oSuccess = false;
+    try {
+      await flushPendingOutletSaves(user.selectedOutlet!);
+      const [gRes, oRes] = await Promise.all([
+        saveGlobalData(user.email, globalToSync, oldGlobalData),
+        saveOutletData(user.email, user.selectedOutlet!, outletMonthlyData, oldOutletData, extraOutletGlobals, true)
+      ]);
+      gSuccess = gRes;
+      oSuccess = oRes;
+    } catch (err) {
+      console.error('[ForceSync] Sync error:', err);
+    }
+
     if (gSuccess || oSuccess) {
       // Refresh all hashes on manual force sync
       globalFields.forEach(field => {
@@ -1495,6 +1507,8 @@ const App: React.FC = () => {
     const newOutletHashes: Record<string, string> = { ...lastSyncedOutlet.current };
 
     Object.keys(outletMonthlyData).forEach(monthKey => {
+      const mNum = parseInt(monthKey, 10);
+      if (isNaN(mNum) || mNum < 0 || mNum > 11) return;
       const currentVal = outletMonthlyData[monthKey];
       const currentHash = JSON.stringify(currentVal);
       if (currentHash !== lastSyncedOutlet.current[monthKey]) {
@@ -1542,8 +1556,8 @@ const App: React.FC = () => {
     setSyncStatus('syncing');
     if (syncTimeout.current) clearTimeout(syncTimeout.current);
     
+    const targetOutletId = user.selectedOutlet!;
     const performSync = async (forcePriority: boolean = false): Promise<boolean> => {
-      flushPendingSyncRef.current = null;
       const oldOutletData: Record<string, any> = {};
       Object.keys(changedMonths).forEach(monthKey => {
         if (lastSyncedOutlet.current[monthKey]) {
@@ -1566,6 +1580,7 @@ const App: React.FC = () => {
         'dailyMainKitchenLedger', 'dailyCashLedger', 'dailySukandaLedger',
         'dailyTgifLedger', 'dailySaungKubilLedger', 'dailyEverestLedger',
         'dailyIkigaiLedger', 'dailyPanfilaLedger', 'dailyKebunkuLedger',
+        'dailyThirdPartyLedger', 'dailyBreakTime', 'dailyGuestSuppliesLedger',
         'dailyTargets', 'dailySales', 'dailyRecording', 'sales',
         'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
       ];
@@ -1582,14 +1597,20 @@ const App: React.FC = () => {
       const isPriority = Boolean(forcePriority || isPrioritySync.current);
       isPrioritySync.current = false;
 
-      const oSuccess = await saveOutletData(
-        user.email, 
-        user.selectedOutlet!, 
-        changedMonths, 
-        oldOutletData,
-        Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
-        isPriority
-      );
+      let oSuccess = false;
+      try {
+        oSuccess = await saveOutletData(
+          user.email,
+          targetOutletId,
+          changedMonths,
+          oldOutletData,
+          Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
+          isPriority
+        );
+      } catch (syncErr) {
+        console.error(`[AutoSync] Save failed for ${targetOutletId}:`, syncErr);
+        oSuccess = false;
+      }
 
       if (oSuccess) {
         if (globalChanged) {
@@ -1602,18 +1623,20 @@ const App: React.FC = () => {
             lastSyncedOutlet.current[monthKey] = JSON.stringify(changedMonths[monthKey]);
           });
         }
+        if (flushPendingSyncRef.current === flushRunner) {
+          flushPendingSyncRef.current = null;
+        }
         setSyncStatus('online');
         persistSyncedHashes();
         
         // Clear draft & pending items only after Firestore confirms persistence
         try {
           const emailKey = user.email!.toLowerCase();
-          const outletKey = user.selectedOutlet!;
-          safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
-          safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
-          safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
-          safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
-          window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
+          safeStorage.removeItem(`BARN_OUTLET_DRAFT_${targetOutletId}`);
+          safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${targetOutletId}`);
+          safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${targetOutletId}`);
+          safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${targetOutletId}`, 'false');
+          window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: targetOutletId } }));
         } catch (e) {
           // Ignore
         }
@@ -1624,8 +1647,18 @@ const App: React.FC = () => {
       }
     };
 
+    const flushRunner = async (): Promise<boolean> => {
+      if (syncTimeout.current) {
+        clearTimeout(syncTimeout.current);
+        syncTimeout.current = null;
+      }
+      const synced = await performSync(true);
+      const flushed = await flushPendingOutletSaves(targetOutletId);
+      return synced && flushed;
+    };
+
     const runPriorityNow = isPrioritySync.current;
-    flushPendingSyncRef.current = () => performSync(true);
+    flushPendingSyncRef.current = flushRunner;
 
     if (runPriorityNow) {
       performSync(true);
@@ -1644,6 +1677,7 @@ const App: React.FC = () => {
         if (flushPendingSyncRef.current) {
           flushPendingSyncRef.current().catch(() => {});
         }
+        flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
         if (syncStatus === 'syncing') {
           e.preventDefault();
           e.returnValue = '';
@@ -1701,8 +1735,11 @@ const App: React.FC = () => {
   // Flush uncommitted local changes when tab hides; never auto-refresh/overwrite outlet forms on tab switch
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && flushPendingSyncRef.current) {
-        flushPendingSyncRef.current().catch(() => {});
+      if (document.visibilityState === 'hidden') {
+        if (flushPendingSyncRef.current) {
+          flushPendingSyncRef.current().catch(() => {});
+        }
+        flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
       }
     };
 
@@ -2006,6 +2043,10 @@ const App: React.FC = () => {
           new Promise(resolve => setTimeout(resolve, 1500))
         ]);
       }
+      await Promise.race([
+        flushPendingOutletSaves(user.selectedOutlet).catch(() => {}),
+        new Promise(resolve => setTimeout(resolve, 1000))
+      ]);
 
       if (emailToRelease) {
         await Promise.race([
@@ -2248,6 +2289,7 @@ const App: React.FC = () => {
     if (flushPendingSyncRef.current) {
       flushPendingSyncRef.current().catch(console.error);
     }
+    flushPendingOutletSaves(user.selectedOutlet).catch(console.error);
 
     if (tab === 'REKAPAN_PATTY_CASH') {
       setActiveModule(ModuleType.REGIONAL_REPORT);
