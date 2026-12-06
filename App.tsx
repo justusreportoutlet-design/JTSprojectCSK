@@ -277,7 +277,11 @@ const App: React.FC = () => {
     }
     if (!outletId) return false;
     try {
-      if (safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletId}`)) return true;
+      const rawDraft = safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletId}`);
+      if (rawDraft) {
+        const parsed = JSON.parse(rawDraft);
+        if (parsed && parsed.isPendingSync !== false) return true;
+      }
       const eKey = (email || '').trim().toLowerCase();
       if (eKey && safeStorage.getItem(`HAS_PENDING_SYNC_${eKey}_${outletId}`) === 'true') return true;
     } catch {
@@ -1048,13 +1052,16 @@ const App: React.FC = () => {
       const parsedDraft = JSON.parse(savedDraftStr);
       if (!parsedDraft || typeof parsedDraft !== 'object') return;
 
-      if (parsedDraft.globalData && typeof parsedDraft.globalData === 'object') {
-        setGlobalDataState(prev => ({ ...prev, ...parsedDraft.globalData }));
+      // Only hydrate/flag as pending when draft contains unsubmitted edits (or when local state is empty)
+      if (parsedDraft.isPendingSync !== false) {
+        if (parsedDraft.globalData && typeof parsedDraft.globalData === 'object') {
+          setGlobalDataState(prev => ({ ...prev, ...parsedDraft.globalData }));
+        }
+        if (parsedDraft.outletMonthlyData && typeof parsedDraft.outletMonthlyData === 'object') {
+          setOutletMonthlyDataState(prev => ({ ...prev, ...parsedDraft.outletMonthlyData }));
+        }
+        setHasPendingSubmit(true);
       }
-      if (parsedDraft.outletMonthlyData && typeof parsedDraft.outletMonthlyData === 'object') {
-        setOutletMonthlyDataState(prev => ({ ...prev, ...parsedDraft.outletMonthlyData }));
-      }
-      setHasPendingSubmit(true);
     } catch {
       // Ignore malformed draft
     }
@@ -1359,12 +1366,13 @@ const App: React.FC = () => {
       }
       let cloudData: any = cloudDataRaw;
 
-      // Only restore from localBackupData if remote cloudData is empty/unavailable
+      // Only restore from saved local draft / localBackupData if remote cloudData is empty/unavailable
       const hasCloudContent = cloudData && typeof cloudData === 'object' && Object.keys(cloudData).length > 0;
-      if (!hasCloudContent && localBackupData) {
+      if (!hasCloudContent && (outletDraftData || localBackupData)) {
+        const fallbackSource = outletDraftData || localBackupData;
         cloudData = {
-          ...(localBackupData.outletMonthlyData || {}),
-          ...(localBackupData.globalData || {})
+          ...(fallbackSource.outletMonthlyData || {}),
+          ...(fallbackSource.globalData || {})
         };
       }
 
@@ -1458,6 +1466,7 @@ const App: React.FC = () => {
         safeStorage.setItem(`HAS_PENDING_SYNC_${cleanEmail}_${outletKey}`, 'false');
       }
 
+      const hasPendingDraftSync = Boolean(outletDraftData && outletDraftData.isPendingSync !== false);
       if (outletDraftData && typeof outletDraftData === 'object') {
         if (isLocalDraftNewerThanCloud) {
           if (outletDraftData.globalData && typeof outletDraftData.globalData === 'object') {
@@ -1473,9 +1482,9 @@ const App: React.FC = () => {
               };
             });
           }
-        } else {
-          safeStorage.removeItem(outletDraftKey);
         }
+        // Keep BARN_OUTLET_DRAFT_${outletKey} persisted per outlet across login/logout/submit
+        // so submitted data stays available locally for instant Submit Ulang without retyping.
       }
 
       if (mergedData) {
@@ -1545,7 +1554,7 @@ const App: React.FC = () => {
             isDeleted: false
           }
         }));
-        setHasPendingSubmit(Boolean((hasPending || outletDraftData) && isLocalDraftNewerThanCloud));
+        setHasPendingSubmit(Boolean((hasPending || hasPendingDraftSync) && isLocalDraftNewerThanCloud));
         setLastSyncInfo({
           at: sCloudLastUpdated || getSyncManifestSnapshot().lastSyncAt || new Date().toISOString(),
           by: (cleanCloudSnapshot as any).lastUpdatedBy || getSyncManifestSnapshot().lastUpdatedBy || cleanEmail,
@@ -1623,8 +1632,25 @@ const App: React.FC = () => {
       }
     });
 
-    // Consolidate ONLY genuinely changed or explicitly edited extra features
-    const curMonthData = outletMonthlyData[filters.month] || {};
+    // Merge saved outlet draft as fallback so Submit Ulang always has complete data even after logout/relogin
+    let effectiveGlobalData = globalData;
+    let effectiveMonthlyData = outletMonthlyData;
+    try {
+      const savedDraftRaw = safeStorage.getItem(`BARN_OUTLET_DRAFT_${user.selectedOutlet}`);
+      if (savedDraftRaw) {
+        const parsedDraft = JSON.parse(savedDraftRaw);
+        if (parsedDraft && typeof parsedDraft === 'object') {
+          if (Object.keys(effectiveMonthlyData || {}).length === 0 && parsedDraft.outletMonthlyData) {
+            effectiveMonthlyData = parsedDraft.outletMonthlyData;
+          }
+          if (parsedDraft.globalData && (!effectiveGlobalData?.staffList || effectiveGlobalData.staffList.length === 0)) {
+            effectiveGlobalData = { ...parsedDraft.globalData, ...effectiveGlobalData };
+          }
+        }
+      }
+    } catch {}
+
+    const curMonthData = effectiveMonthlyData[filters.month] || {};
     const oldCurMonthData = oldOutletData[filters.month] || {};
     const extraOutletGlobals: Record<string, any> = {};
     const editedKeys = Array.from<string>(userEditedKeysRef.current);
@@ -1644,15 +1670,27 @@ const App: React.FC = () => {
       'dailyGoogleReview', 'dailyQA', 'energyCost'
     ];
     featureKeys.forEach(k => {
-      const val = curMonthData[k] !== undefined ? curMonthData[k] : (globalData as any)[k];
+      const val = curMonthData[k] !== undefined ? curMonthData[k] : (effectiveGlobalData as any)[k];
       if (val === undefined) return;
-      const isGlobalDiff = globalFields.includes(k) && JSON.stringify((globalData as any)[k]) !== JSON.stringify(oldGlobalData[k]);
+      const isGlobalDiff = globalFields.includes(k) && JSON.stringify((effectiveGlobalData as any)[k]) !== JSON.stringify(oldGlobalData[k]);
       const isMonthDiff = JSON.stringify(curMonthData[k]) !== JSON.stringify(oldCurMonthData[k]);
       const isUserEdited = userEditedKeysRef.current.has(k);
       if (isGlobalDiff || isMonthDiff || isUserEdited) {
         extraOutletGlobals[k] = val;
       }
     });
+
+    // When user clicks Submit Ulang without new typing edits, include all populated featureKeys for re-sync
+    const isResubmitAll = Object.keys(extraOutletGlobals).length === 0 && editedKeys.length === 0;
+    if (isResubmitAll) {
+      featureKeys.forEach(k => {
+        const val = curMonthData[k] !== undefined ? curMonthData[k] : (effectiveGlobalData as any)[k];
+        if (val === undefined || val === null) return;
+        if (Array.isArray(val) && val.length === 0) return;
+        if (typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length === 0) return;
+        extraOutletGlobals[k] = val;
+      });
+    }
     
     const runForceSubmit = async (): Promise<boolean> => {
       if (submitInFlightPromiseRef.current) {
@@ -1668,14 +1706,15 @@ const App: React.FC = () => {
             saveOutletData(
               user.email,
               user.selectedOutlet!,
-              outletMonthlyData,
+              effectiveMonthlyData,
               oldOutletData,
               Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
               true,
               {
                 explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
                 changedFeatureKeys: editedKeys,
-                skipNotification: !submitFeature && editedKeys.length === 0
+                skipNotification: !submitFeature && editedKeys.length === 0,
+                forceResubmit: true
               }
             )
           ]);
@@ -1689,16 +1728,24 @@ const App: React.FC = () => {
           userEditedKeysRef.current.clear();
           pendingSubmitFeatureRef.current = null;
           globalFields.forEach(field => {
-            lastSyncedGlobal.current[field] = JSON.stringify((globalData as any)[field]);
+            lastSyncedGlobal.current[field] = JSON.stringify((effectiveGlobalData as any)[field]);
           });
-          Object.keys(outletMonthlyData).forEach(monthKey => {
-            lastSyncedOutlet.current[monthKey] = JSON.stringify(outletMonthlyData[monthKey]);
+          Object.keys(effectiveMonthlyData).forEach(monthKey => {
+            lastSyncedOutlet.current[monthKey] = JSON.stringify(effectiveMonthlyData[monthKey]);
           });
           persistSyncedHashes();
           try {
             const emailKey = user.email!.toLowerCase();
             const outletKey = user.selectedOutlet!;
-            safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
+            const nowSavedMs = Date.now();
+            // Keep submitted draft persisted per outlet even after Submit & Logout so user can Submit Ulang without retyping
+            safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletKey}`, JSON.stringify({
+              globalData: effectiveGlobalData,
+              outletMonthlyData: effectiveMonthlyData,
+              timestamp: nowSavedMs,
+              submittedAt: nowSavedMs,
+              isPendingSync: false
+            }));
             safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
             safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
             safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
@@ -1713,11 +1760,11 @@ const App: React.FC = () => {
               ...prev,
               [outletKeyForReport]: {
                 ...existingOutlet,
-                ...outletMonthlyData,
-                ...globalData,
+                ...effectiveMonthlyData,
+                ...effectiveGlobalData,
                 monthlyData: {
                   ...(existingOutlet.monthlyData || {}),
-                  ...outletMonthlyData
+                  ...effectiveMonthlyData
                 },
                 lastUpdatedBy: user.email,
                 _lastUpdated: nowIso,
@@ -1839,7 +1886,8 @@ const App: React.FC = () => {
       safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletKey}`, JSON.stringify({
         globalData,
         outletMonthlyData,
-        timestamp: Date.now()
+        timestamp: Date.now(),
+        isPendingSync: true
       }));
       safeStorage.setItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`, JSON.stringify(globalData));
       safeStorage.setItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`, JSON.stringify(outletMonthlyData));
@@ -1971,10 +2019,17 @@ const App: React.FC = () => {
           });
           persistSyncedHashes();
           
-          // Clear draft & pending items only after Firestore confirms Submit persistence
+          // Mark draft as submitted and keep it persisted per outlet even after logout for instant Submit Ulang
           try {
             const emailKey = user.email!.toLowerCase();
-            safeStorage.removeItem(`BARN_OUTLET_DRAFT_${targetOutletId}`);
+            const nowSavedMs = Date.now();
+            safeStorage.setItem(`BARN_OUTLET_DRAFT_${targetOutletId}`, JSON.stringify({
+              globalData,
+              outletMonthlyData,
+              timestamp: nowSavedMs,
+              submittedAt: nowSavedMs,
+              isPendingSync: false
+            }));
             safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${targetOutletId}`);
             safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${targetOutletId}`);
             safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${targetOutletId}`, 'false');

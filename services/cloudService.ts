@@ -857,6 +857,7 @@ export interface SaveOutletOptions {
   explicitNotifMessage?: string;
   skipNotification?: boolean;
   changedFeatureKeys?: string[];
+  forceResubmit?: boolean;
 }
 
 const lastFirestoreWriteByOutlet: Record<string, number> = {};
@@ -1084,7 +1085,7 @@ async function executeFirestoreWrite(
       completeMonthsToMerge[monthIdx] = compactMonth;
 
       const oldMonth = oldDataToCompare?.[monthIdx];
-      if (oldMonth && typeof oldMonth === 'object') {
+      if (!options?.forceResubmit && oldMonth && typeof oldMonth === 'object') {
         Object.entries(compactMonth).forEach(([fKey, fVal]) => {
           if (fVal === undefined) return;
           if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
@@ -1123,7 +1124,8 @@ async function executeFirestoreWrite(
         Object.entries(compactMonth).forEach(([fKey, fVal]) => {
           if (fVal === undefined) return;
           if (!/^[a-zA-Z0-9_-]+$/.test(fKey)) return;
-          if (hasOldDataSnapshot && !isNonEmptyFeatureValue(fVal)) return;
+          if (!options?.forceResubmit && hasOldDataSnapshot && !isNonEmptyFeatureValue(fVal)) return;
+          if (options?.forceResubmit && !isNonEmptyFeatureValue(fVal)) return;
           flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
           hasData = true;
           if (!isEffectivelyEmptyOrDefaultFeature(fKey, fVal)) {
@@ -1147,7 +1149,7 @@ async function executeFirestoreWrite(
       });
     }
 
-    if (!hasData) return true;
+    if (!hasData && !options?.forceResubmit) return true;
 
     const buildSafeMergePayload = (stripHeavyFromMonths: boolean): Record<string, any> => {
       const safeMonthly: Record<string, any> = {};
@@ -1355,6 +1357,7 @@ export async function saveOutletData(
     pendingFirestorePayloadByOutlet[outletId].options = {
       skipNotification: prevSkip && nextSkip,
       explicitNotifMessage: options?.explicitNotifMessage || prevOpts?.explicitNotifMessage,
+      forceResubmit: Boolean(prevOpts?.forceResubmit || options?.forceResubmit),
       changedFeatureKeys: Array.from(new Set([
         ...(prevOpts?.changedFeatureKeys || []),
         ...(options?.changedFeatureKeys || [])
