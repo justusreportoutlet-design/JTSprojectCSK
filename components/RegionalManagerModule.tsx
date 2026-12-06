@@ -3271,11 +3271,13 @@ const RegionalManagerModule: React.FC<RMProps> = ({
                     {[2024, 2025, 2026].map(y => <option key={y} value={y}>{y}</option>)}
                   </select>
                   <button 
-                    onClick={onRefresh}
-                    className="bg-slate-800 hover:bg-slate-700 border border-white/10 rounded-xl px-3 py-2 text-white font-black text-[10px] outline-none flex items-center justify-center gap-2"
-                    title="Sync All Data"
+                    type="button"
+                    disabled={true}
+                    className="bg-slate-900/60 border border-white/5 rounded-xl px-3 py-2 text-slate-500 font-black text-[10px] outline-none flex items-center justify-center gap-1.5 opacity-45 cursor-not-allowed"
+                    title="Tombol Refresh dibekukan — Data laporan otomatis update live setelah Submit"
                   >
                     <i className="fas fa-sync"></i>
+                    <i className="fas fa-lock text-[8px] text-amber-400/80"></i>
                   </button>
                   <button 
                     onClick={() => setIsPreviewMode(!isPreviewMode)}

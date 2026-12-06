@@ -132,8 +132,8 @@ const Header: React.FC<Props> = ({
 
   const status = getStatusConfig();
   const syncTooltip = lastSyncAt
-    ? `Sync Firebase Tercepat (${formattedSyncTime})${lastUpdatedBy ? ` • Update terakhir oleh ${lastUpdatedBy}` : ''} — Klik untuk cek update`
-    : 'Klik untuk cek data terbaru dari Firebase Cloud';
+    ? `Live Sync onSnapshot Aktif (${formattedSyncTime})${lastUpdatedBy ? ` • Update terakhir oleh ${lastUpdatedBy}` : ''} — Otomatis update setelah Submit`
+    : 'Live Sync onSnapshot Aktif — Data otomatis terupdate ke seluruh laporan setelah Submit';
 
   return (
     <div className="flex flex-col gap-1 mb-4">
@@ -228,12 +228,13 @@ const Header: React.FC<Props> = ({
         </button>
 
         <button 
-          onClick={onRefresh}
-          disabled={isRefreshing}
-          className={`p-3 rounded-xl bg-white/5 hover:bg-white/10 text-white transition-all flex items-center justify-center shrink-0 ${isRefreshing ? 'opacity-50 cursor-not-allowed' : ''}`}
-          title="Refresh Data"
+          type="button"
+          disabled={true}
+          className="p-3 rounded-xl bg-slate-800/50 text-slate-500 border border-white/5 opacity-45 cursor-not-allowed flex items-center justify-center shrink-0 relative"
+          title="Tombol Refresh dibekukan — Data otomatis sync live ke seluruh laporan setelah Submit"
         >
-          <i className={`fas fa-sync-alt text-sm ${isRefreshing ? 'fa-spin' : ''}`}></i>
+          <i className="fas fa-sync-alt text-sm"></i>
+          <i className="fas fa-lock text-[7px] absolute bottom-1.5 right-1.5 text-amber-400/80"></i>
         </button>
 
         <button 
@@ -296,14 +297,12 @@ const Header: React.FC<Props> = ({
             <div className="text-right">
               <div className="text-[8px] font-black text-white uppercase leading-none truncate max-w-[80px] md:max-w-[120px]">{(user.email || '').split('@')[0]}</div>
               <div className="text-[7px] font-black text-indigo-400 uppercase leading-none mt-1 truncate max-w-[80px] md:max-w-[120px]">{user.selectedOutlet || 'No Outlet'}</div>
-              <button
-                type="button"
-                onClick={onRefresh}
+              <div
                 title={syncTooltip}
-                className={`text-[7px] font-bold ${status.color} uppercase flex items-center gap-1 mt-1 justify-end hover:underline cursor-pointer`}
+                className={`text-[7px] font-bold ${status.color} uppercase flex items-center gap-1 mt-1 justify-end`}
               >
                 <i className={`fas ${status.icon} text-[6px]`}></i> {status.label}
-              </button>
+              </div>
             </div>
             <div className="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center text-[9px] font-black shadow-lg shrink-0">
               {user.email.charAt(0).toUpperCase()}

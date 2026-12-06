@@ -5,7 +5,16 @@ import { Outlet, ModuleType, OutletConfig } from '../types';
 import { getActiveOutletConfigs, isOutletInactive } from '../constants';
 import { safeStorage } from '../lib/safeStorage';
 import { OutletControlModal } from './OutletControlModal';
-import { claimEmailSessionLock, checkEmailSessionLock } from '../services/cloudService';
+import {
+  claimEmailSessionLock,
+  checkEmailSessionLock,
+  claimOutletLock,
+  releaseOutletLock,
+  subscribeOutletLocks,
+  getOutletLockMapKey,
+  getDeviceSessionId,
+  OutletLockEntry
+} from '../services/cloudService';
 
 interface Props {
   onLogin: (email: string, outlet: Outlet) => void;
@@ -69,6 +78,22 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
     () => safeStorage.getItem('BARN_INACTIVITY_LOGGED_OUT') === 'true'
   );
   const [emailLockError, setEmailLockError] = useState<string | null>(null);
+  const [outletLocks, setOutletLocks] = useState<Record<string, OutletLockEntry>>({});
+  const mySessionId = useMemo(() => getDeviceSessionId(), []);
+
+  useEffect(() => {
+    const unsubLocks = subscribeOutletLocks((locks) => {
+      setOutletLocks(locks);
+    });
+    return unsubLocks;
+  }, []);
+
+  const getActiveLockForOutlet = (outletName: string): OutletLockEntry | null => {
+    if (!outletName) return null;
+    const entry = outletLocks[getOutletLockMapKey(outletName)];
+    if (!entry || !entry.sessionId || entry.sessionId === mySessionId) return null;
+    return entry;
+  };
 
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (user) => {
@@ -127,8 +152,27 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
       console.warn('[LoginModule] Auth anonymous notice:', err);
     }
 
+    const preOutletLock = getActiveLockForOutlet(selectedOutlet);
+    if (preOutletLock) {
+      const msg = `Outlet ${selectedOutlet} sedang dibuka oleh ${preOutletLock.email || 'user lain'}. Akses ditolak sementara agar pengisian data tidak terganggu. Outlet dapat dibuka kembali setelah user tersebut keluar atau menutup aplikasi.`;
+      setEmailLockError(msg);
+      showToast?.(msg, 'error');
+      setLoading(false);
+      return;
+    }
+
+    const outletLockRes = await claimOutletLock(selectedOutlet, cleanEmail);
+    if (!outletLockRes.allowed) {
+      const msg = `Outlet ${selectedOutlet} sedang dibuka oleh ${outletLockRes.lockedByEmail || 'user lain'}. Akses ditolak sementara agar pengisian data tidak terganggu. Outlet dapat dibuka kembali setelah user tersebut keluar atau menutup aplikasi.`;
+      setEmailLockError(msg);
+      showToast?.(msg, 'error');
+      setLoading(false);
+      return;
+    }
+
     const lockRes = await claimEmailSessionLock(cleanEmail, selectedOutlet);
     if (!lockRes.allowed) {
+      await releaseOutletLock(selectedOutlet);
       const msg = `Email ${cleanEmail} sedang login di outlet ${lockRes.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`;
       setEmailLockError(msg);
       showToast?.(msg, 'error');
@@ -161,8 +205,18 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
         const userEmail = result.user.email.toLowerCase();
 
         if (selectedOutlet && !isOutletInactive(selectedOutlet)) {
+          const outletLockRes = await claimOutletLock(selectedOutlet, userEmail);
+          if (!outletLockRes.allowed) {
+            const msg = `Outlet ${selectedOutlet} sedang dibuka oleh ${outletLockRes.lockedByEmail || 'user lain'}. Akses ditolak sementara agar pengisian data tidak terganggu.`;
+            setEmailLockError(msg);
+            showToast?.(msg, 'error');
+            setLoading(false);
+            return;
+          }
+
           const lockRes = await claimEmailSessionLock(userEmail, selectedOutlet);
           if (!lockRes.allowed) {
+            await releaseOutletLock(selectedOutlet);
             const msg = `Email ${userEmail} sedang login di outlet ${lockRes.activeOutlet || 'lain'} dan tidak dapat digunakan login oleh user lain.`;
             await auth.signOut().catch(() => {});
             safeStorage.removeItem('MANUAL_USER_EMAIL');
@@ -372,21 +426,47 @@ const LoginModule: React.FC<Props> = ({ onLogin, onPublicView, isFullScreen, onT
             </label>
             <select 
               value={selectedOutlet}
-              onChange={(e) => setSelectedOutlet(e.target.value as Outlet)}
+              onChange={(e) => {
+                const chosen = e.target.value as Outlet;
+                setSelectedOutlet(chosen);
+                const lockInfo = getActiveLockForOutlet(chosen);
+                if (lockInfo) {
+                  const msg = `Outlet ${chosen} sedang dibuka oleh ${lockInfo.email || 'user lain'}. Akses ditolak sementara agar pengisian data tidak terganggu. Outlet dapat dibuka kembali setelah user tersebut keluar atau menutup aplikasi.`;
+                  setEmailLockError(msg);
+                  showToast?.(msg, 'error');
+                } else {
+                  setEmailLockError(null);
+                }
+              }}
               className="w-full bg-slate-900 border border-white/10 rounded-2xl p-3.5 text-white font-bold text-sm outline-none focus:ring-2 ring-purple-500 transition-all font-sans cursor-pointer"
               required
             >
               <option value="">-- Pilih Outlet Anda --</option>
               {(Object.entries(groupedOutlets) as [string, OutletConfig[]][]).map(([area, list]) => (
                 <optgroup key={area} label={`📍 ${area}`} className="bg-slate-950 text-indigo-400 font-black">
-                  {list.map(cfg => (
-                    <option key={cfg.name} value={cfg.name} className="bg-slate-900 text-white font-bold">
-                      {cfg.name}
-                    </option>
-                  ))}
+                  {list.map(cfg => {
+                    const activeLock = getActiveLockForOutlet(cfg.name);
+                    return (
+                      <option
+                        key={cfg.name}
+                        value={cfg.name}
+                        className={`bg-slate-900 font-bold ${activeLock ? 'text-rose-400' : 'text-white'}`}
+                      >
+                        {activeLock
+                          ? `🔒 ${cfg.name} (Sedang dibuka: ${(activeLock.email || 'user').split('@')[0]})`
+                          : cfg.name}
+                      </option>
+                    );
+                  })}
                 </optgroup>
               ))}
             </select>
+            {selectedOutlet && getActiveLockForOutlet(selectedOutlet) && (
+              <p className="text-[11px] font-bold text-rose-400 mt-1 flex items-center gap-1.5">
+                <i className="fas fa-lock"></i>
+                Outlet ini sedang diisi user lain. Pilih outlet lain atau tunggu hingga user keluar/menutup aplikasi.
+              </p>
+            )}
           </div>
 
           {/* 2. Email User */}

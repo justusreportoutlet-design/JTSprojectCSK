@@ -15,9 +15,12 @@ import {
   serverTimestamp,
   deleteField,
   deleteDoc,
-  runTransaction
+  runTransaction,
+  onSnapshot
 } from "firebase/firestore";
+import { onIdTokenChanged } from "firebase/auth";
 import { auth, db } from "../firebase";
+import firebaseConfig from "../firebase-applet-config.json";
 import { safeStorage } from "../lib/safeStorage";
 
 import { Notification, Outlet } from "../types";
@@ -472,18 +475,61 @@ export async function fetchLatestNotificationsOnce(): Promise<Notification[]> {
 
 export function startNotificationListener(onUpdate: (notifications: Notification[]) => void) {
   if (!checkQuota()) return () => {};
-  
-  let isSubscribed = true;
-  fetchLatestNotificationsOnce().then((dedupedNotifs) => {
-    if (isSubscribed && dedupedNotifs.length > 0) {
-      onUpdate(dedupedNotifs);
-    } else if (isSubscribed) {
-      onUpdate(dedupedNotifs);
-    }
-  }).catch(() => {});
 
+  const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
+  const q = query(notifRef, orderBy("timestamp", "desc"), limit(15));
+  const isLegacyCamelDumpMsg = (msg: string) =>
+    /^Menyimpan data [a-z][a-zA-Z0-9]*(?:,\s*[a-z][a-zA-Z0-9]*)*$/.test(msg.trim());
+
+  let isSubscribed = true;
+
+  const unsubscribe = onSnapshot(
+    q,
+    { includeMetadataChanges: false },
+    (snap) => {
+      if (!isSubscribed) return;
+      const rawNotifs: Array<Notification & { _ts: number }> = [];
+      snap.forEach((docSnap) => {
+        const data = docSnap.data();
+        const tsMs = toTimestampMs(data.timestamp);
+        rawNotifs.push({
+          id: docSnap.id,
+          user: data.user,
+          outlet: data.outlet,
+          message: data.message,
+          timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString()),
+          _ts: tsMs
+        });
+      });
+
+      rawNotifs.sort((a, b) => b._ts - a._ts);
+      const seenOutletMsg = new Set<string>();
+      const dedupedNotifs: Notification[] = [];
+      for (const item of rawNotifs) {
+        const trimmedMsg = (item.message || '').trim();
+        if (!trimmedMsg || isLegacyCamelDumpMsg(trimmedMsg)) continue;
+        const outletKey = normalizeOutletKey(item.outlet) || (item.outlet || '').trim().toUpperCase();
+        const msgKey = trimmedMsg.toLowerCase();
+        const dedupKey = `${outletKey}::${msgKey}`;
+        if (seenOutletMsg.has(dedupKey)) continue;
+        seenOutletMsg.add(dedupKey);
+        const { _ts: _ignored, ...cleanNotif } = item;
+        dedupedNotifs.push(cleanNotif);
+        if (dedupedNotifs.length >= 15) break;
+      }
+
+      onUpdate(dedupedNotifs);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LISTEN, NOTIFICATIONS_COLLECTION);
+    }
+  );
+
+  activeListeners.push(unsubscribe);
   return () => {
     isSubscribed = false;
+    unsubscribe();
+    activeListeners = activeListeners.filter(u => u !== unsubscribe);
   };
 }
 
@@ -1207,7 +1253,7 @@ async function executeFirestoreWrite(
       // Do not fail data save if notification write/prune fails
     }
 
-    void bumpSyncManifest({
+    await bumpSyncManifest({
       outletId,
       email: safeEmail,
       notifUpdated: wroteNotif
@@ -1766,6 +1812,7 @@ export async function syncLatestChangesIfNeeded(params?: {
   activeOutlet?: string;
   force?: boolean;
   minIntervalMs?: number;
+  manifestOverride?: SyncManifestDoc;
 }): Promise<{
   checked: boolean;
   updated: boolean;
@@ -1781,7 +1828,7 @@ export async function syncLatestChangesIfNeeded(params?: {
   const minIntervalMs = params?.minIntervalMs ?? 30000;
   const now = Date.now();
 
-  if (!force && now - localManifestBaseline.lastCheckAtMs < minIntervalMs) {
+  if (!force && !params?.manifestOverride && now - localManifestBaseline.lastCheckAtMs < minIntervalMs) {
     return {
       checked: false,
       updated: false,
@@ -1800,15 +1847,20 @@ export async function syncLatestChangesIfNeeded(params?: {
   let notifications: Notification[] | undefined;
 
   try {
-    const manifestRef = doc(db, 'system_config', 'sync_manifest');
-    let snap;
-    try {
-      snap = await getDocFromServer(manifestRef);
-    } catch {
-      snap = await getDoc(manifestRef);
+    let m: SyncManifestDoc = {};
+    if (params?.manifestOverride) {
+      m = params.manifestOverride;
+    } else {
+      const manifestRef = doc(db, 'system_config', 'sync_manifest');
+      let snap;
+      try {
+        snap = await getDocFromServer(manifestRef);
+      } catch {
+        snap = await getDoc(manifestRef);
+      }
+      m = snap.exists() ? (snap.data() as SyncManifestDoc) : {};
     }
 
-    const m: SyncManifestDoc = snap.exists() ? (snap.data() as SyncManifestDoc) : {};
     const manifestGlobalV = Number(m.globalVersion || 0);
     const manifestConfigV = Number(m.configVersion || 0);
     const manifestNotifV = Number(m.notifVersion || 0);
@@ -2143,6 +2195,331 @@ export async function refreshEmailSessionLock(
     });
   } catch {
     // Ignore background heartbeat failure
+  }
+}
+
+export function subscribeSyncManifest(
+  onManifestUpdate: (manifest: SyncManifestDoc) => void
+): () => void {
+  if (!checkQuota()) return () => {};
+  const manifestRef = doc(db, 'system_config', 'sync_manifest');
+  const unsubscribe = onSnapshot(
+    manifestRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+      onManifestUpdate(snap.data() as SyncManifestDoc);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LISTEN, 'system_config/sync_manifest');
+    }
+  );
+  activeListeners.push(unsubscribe);
+  return () => {
+    unsubscribe();
+    activeListeners = activeListeners.filter(u => u !== unsubscribe);
+  };
+}
+
+let cachedAuthIdToken: string | null = null;
+try {
+  onIdTokenChanged(auth, (fbUser) => {
+    if (!fbUser) {
+      cachedAuthIdToken = null;
+      return;
+    }
+    fbUser.getIdToken().then((t) => {
+      cachedAuthIdToken = t;
+    }).catch(() => {});
+  });
+} catch {
+  // Ignore outside browser/auth runtime
+}
+
+export interface OutletLockEntry {
+  outlet: string;
+  email: string;
+  sessionId: string;
+  lockedAt: number;
+  lastActiveAt: number;
+}
+
+const OUTLET_LOCKS_DOC_ID = 'outlet_locks';
+
+export function getOutletLockMapKey(outlet: string): string {
+  const norm = normalizeOutletKey(outlet) || String(outlet || '').trim().toUpperCase();
+  return norm.replace(/[^A-Z0-9_]/g, '_') || 'OUTLET';
+}
+
+export function isOutletLockEntryActive(entry: any, excludeMySessionId?: string): boolean {
+  if (!entry || typeof entry !== 'object') return false;
+  const sid = String(entry.sessionId || '');
+  const lastActiveAt = Number(entry.lastActiveAt || 0);
+  if (!sid || lastActiveAt <= 0) return false;
+  if (excludeMySessionId && sid === excludeMySessionId) return false;
+  return Date.now() - lastActiveAt < SESSION_LOCK_TTL_MS;
+}
+
+export function subscribeOutletLocks(
+  onUpdate: (locksByKey: Record<string, OutletLockEntry>) => void
+): () => void {
+  if (!checkQuota()) return () => {};
+  const locksRef = doc(db, 'system_config', OUTLET_LOCKS_DOC_ID);
+  const unsubscribe = onSnapshot(
+    locksRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      const rawLocks = snap.exists() ? ((snap.data()?.locks || {}) as Record<string, any>) : {};
+      const activeLocks: Record<string, OutletLockEntry> = {};
+      Object.entries(rawLocks).forEach(([k, entry]) => {
+        if (isOutletLockEntryActive(entry)) {
+          activeLocks[k] = entry as OutletLockEntry;
+        }
+      });
+      onUpdate(activeLocks);
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LISTEN, `system_config/${OUTLET_LOCKS_DOC_ID}`);
+    }
+  );
+  activeListeners.push(unsubscribe);
+  return () => {
+    unsubscribe();
+    activeListeners = activeListeners.filter(u => u !== unsubscribe);
+  };
+}
+
+export async function checkOutletLock(outlet: string): Promise<{
+  locked: boolean;
+  lockedByEmail?: string;
+  lockedOutlet?: string;
+}> {
+  const mapKey = getOutletLockMapKey(outlet);
+  if (!mapKey) return { locked: false };
+  try {
+    const locksRef = doc(db, 'system_config', OUTLET_LOCKS_DOC_ID);
+    let snap;
+    try {
+      snap = await getDocFromServer(locksRef);
+    } catch {
+      snap = await getDoc(locksRef);
+    }
+    if (snap.exists()) {
+      const entry = snap.data()?.locks?.[mapKey];
+      const mySessionId = getDeviceSessionId();
+      if (isOutletLockEntryActive(entry, mySessionId)) {
+        return {
+          locked: true,
+          lockedByEmail: entry.email || 'user lain',
+          lockedOutlet: entry.outlet || outlet
+        };
+      }
+    }
+  } catch {
+    // Ignore transient network error
+  }
+  return { locked: false };
+}
+
+export async function claimOutletLock(
+  outlet: string,
+  email: string
+): Promise<{ allowed: boolean; lockedByEmail?: string; lockedOutlet?: string }> {
+  const mapKey = getOutletLockMapKey(outlet);
+  const normalizedEmail = (email || '').trim().toLowerCase().slice(0, 128) || 'user';
+  if (!mapKey) return { allowed: true };
+  const mySessionId = getDeviceSessionId();
+  const locksRef = doc(db, 'system_config', OUTLET_LOCKS_DOC_ID);
+
+  try {
+    return await runTransaction(db, async (tx) => {
+      const snap = await tx.get(locksRef);
+      const currentLocks = snap.exists() ? (snap.data()?.locks || {}) : {};
+      const existing = currentLocks[mapKey];
+      if (isOutletLockEntryActive(existing, mySessionId)) {
+        return {
+          allowed: false,
+          lockedByEmail: existing.email || 'user lain',
+          lockedOutlet: existing.outlet || outlet
+        };
+      }
+      const now = Date.now();
+      tx.set(
+        locksRef,
+        {
+          locks: {
+            [mapKey]: {
+              outlet: outlet || mapKey,
+              email: normalizedEmail,
+              sessionId: mySessionId,
+              lockedAt: existing?.sessionId === mySessionId && existing?.lockedAt ? existing.lockedAt : now,
+              lastActiveAt: now
+            }
+          },
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+      return { allowed: true };
+    });
+  } catch (err) {
+    console.warn('[OutletLock] Transaction notice:', err);
+    const fallback = await checkOutletLock(outlet);
+    if (fallback.locked) {
+      return {
+        allowed: false,
+        lockedByEmail: fallback.lockedByEmail,
+        lockedOutlet: fallback.lockedOutlet
+      };
+    }
+    return { allowed: true };
+  }
+}
+
+export async function refreshOutletLock(
+  outlet: string,
+  email: string,
+  lastActiveAtMs: number
+): Promise<void> {
+  const mapKey = getOutletLockMapKey(outlet);
+  const normalizedEmail = (email || '').trim().toLowerCase().slice(0, 128) || 'user';
+  if (!mapKey) return;
+  const mySessionId = getDeviceSessionId();
+  const locksRef = doc(db, 'system_config', OUTLET_LOCKS_DOC_ID);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(locksRef);
+      const existing = snap.exists() ? snap.data()?.locks?.[mapKey] : null;
+      if (isOutletLockEntryActive(existing, mySessionId)) {
+        return;
+      }
+      tx.set(
+        locksRef,
+        {
+          locks: {
+            [mapKey]: {
+              outlet: outlet || mapKey,
+              email: normalizedEmail,
+              sessionId: mySessionId,
+              lockedAt: existing?.lockedAt || lastActiveAtMs,
+              lastActiveAt: lastActiveAtMs
+            }
+          },
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    });
+  } catch {
+    // Ignore background refresh error
+  }
+}
+
+export async function releaseOutletLock(outlet?: string): Promise<void> {
+  if (!outlet) return;
+  const mapKey = getOutletLockMapKey(outlet);
+  if (!mapKey) return;
+  const mySessionId = getDeviceSessionId();
+  const locksRef = doc(db, 'system_config', OUTLET_LOCKS_DOC_ID);
+  try {
+    await runTransaction(db, async (tx) => {
+      const snap = await tx.get(locksRef);
+      if (!snap.exists()) return;
+      const existing = snap.data()?.locks?.[mapKey];
+      if (!existing) return;
+      if (existing.sessionId && existing.sessionId !== mySessionId) {
+        return;
+      }
+      tx.set(
+        locksRef,
+        {
+          locks: {
+            [mapKey]: {
+              outlet: existing.outlet || outlet,
+              email: '',
+              sessionId: '',
+              lockedAt: 0,
+              lastActiveAt: 0
+            }
+          },
+          updatedAt: serverTimestamp()
+        },
+        { merge: true }
+      );
+    });
+  } catch {
+    // Ignore release error
+  }
+}
+
+export function releaseLocksOnUnload(outlet?: string, email?: string): void {
+  const projectId = firebaseConfig.projectId;
+  const databaseId = firebaseConfig.firestoreDatabaseId || '(default)';
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  if (cachedAuthIdToken) {
+    headers.Authorization = `Bearer ${cachedAuthIdToken}`;
+  }
+
+  if (outlet) {
+    const mapKey = getOutletLockMapKey(outlet);
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/system_config/${OUTLET_LOCKS_DOC_ID}?updateMask.fieldPaths=locks.${encodeURIComponent(mapKey)}`;
+    try {
+      void fetch(url, {
+        method: 'PATCH',
+        keepalive: true,
+        headers,
+        body: JSON.stringify({
+          fields: {
+            locks: {
+              mapValue: {
+                fields: {
+                  [mapKey]: {
+                    mapValue: {
+                      fields: {
+                        outlet: { stringValue: outlet },
+                        email: { stringValue: '' },
+                        sessionId: { stringValue: '' },
+                        lockedAt: { integerValue: '0' },
+                        lastActiveAt: { integerValue: '0' }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        })
+      }).catch(() => {});
+    } catch {
+      // Ignore keepalive unload failure
+    }
+    void releaseOutletLock(outlet);
+  }
+
+  if (email) {
+    const normalized = email.trim().toLowerCase();
+    if (normalized) {
+      const emailDocId = getEmailLockDocId(normalized);
+      const emailUrl = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/${encodeURIComponent(databaseId)}/documents/system_config/${encodeURIComponent(emailDocId)}?updateMask.fieldPaths=active&updateMask.fieldPaths=sessionId&updateMask.fieldPaths=outlet&updateMask.fieldPaths=lastActiveAt`;
+      try {
+        void fetch(emailUrl, {
+          method: 'PATCH',
+          keepalive: true,
+          headers,
+          body: JSON.stringify({
+            fields: {
+              active: { booleanValue: false },
+              sessionId: { stringValue: '' },
+              outlet: { stringValue: '' },
+              lastActiveAt: { integerValue: '0' }
+            }
+          })
+        }).catch(() => {});
+      } catch {
+        // Ignore keepalive unload failure
+      }
+      void releaseEmailSessionLock(normalized);
+    }
   }
 }
 

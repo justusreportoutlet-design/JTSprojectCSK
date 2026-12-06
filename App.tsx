@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
 import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson } from './services/cloudService';
+import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson, subscribeSyncManifest, claimOutletLock, refreshOutletLock, releaseOutletLock, releaseLocksOnUnload } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -248,6 +248,7 @@ const App: React.FC = () => {
   const isLoggingOutRef = useRef(false);
   const lastActivityRef = useRef<number>(Date.now());
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
+  const unloadReleasedAtRef = useRef<number>(0);
   const selectedOutletRef = useRef<Outlet | undefined>(undefined);
   useEffect(() => {
     selectedOutletRef.current = user.selectedOutlet;
@@ -916,6 +917,18 @@ const App: React.FC = () => {
       }).catch(() => {});
     };
 
+    const unsubscribeManifest = (user.isLoggedIn || isPublicView)
+      ? subscribeSyncManifest((manifest) => {
+          syncLatestChangesIfNeeded({
+            activeOutlet: selectedOutletRef.current,
+            manifestOverride: manifest
+          }).then((res) => {
+            applyDeltaSyncResult(res, false);
+            setSyncStatus('online');
+          }).catch(() => {});
+        })
+      : () => {};
+
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
         runLightweightManifestCheck();
@@ -928,6 +941,7 @@ const App: React.FC = () => {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('focus', handleFocus);
     return () => {
+      unsubscribeManifest();
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
     };
@@ -1253,6 +1267,7 @@ const App: React.FC = () => {
 
     const cleanEmail = (email || '').trim().toLowerCase();
     const outletKey = outlet;
+    let loginAborted = false;
 
     try {
       // 1. Ensure Firebase authentication is initialized (non-blocking race)
@@ -1268,9 +1283,30 @@ const App: React.FC = () => {
         }
       }
 
+      // Enforce exclusive outlet lock: reject other users while this outlet is open
+      const outletLockRes = await claimOutletLock(outletKey, cleanEmail);
+      if (!outletLockRes.allowed) {
+        loginAborted = true;
+        safeStorage.removeItem('BARN_USER_SESSION');
+        safeStorage.removeItem('MANUAL_USER_EMAIL');
+        safeStorage.removeItem('BARN_SELECTED_OUTLET');
+        safeStorage.removeItem('BARN_LAST_ACTIVITY_AT');
+        await signOut(auth).catch(() => {});
+        setUser({ email: '', isLoggedIn: false, selectedOutlet: undefined });
+        setIsPublicView(false);
+        setIsRefreshing(false);
+        showToast(
+          `Outlet ${outletKey} sedang dibuka oleh ${outletLockRes.lockedByEmail || 'user lain'}. Akses ditolak sementara agar pengisian data tidak terganggu.`,
+          'error'
+        );
+        return;
+      }
+
       // Enforce single active user per email across all outlets/devices
       const lockRes = await claimEmailSessionLock(cleanEmail, outletKey);
       if (!lockRes.allowed) {
+        loginAborted = true;
+        await releaseOutletLock(outletKey).catch(() => {});
         safeStorage.removeItem('BARN_USER_SESSION');
         safeStorage.removeItem('MANUAL_USER_EMAIL');
         safeStorage.removeItem('BARN_SELECTED_OUTLET');
@@ -1509,7 +1545,10 @@ const App: React.FC = () => {
     } catch (loginError) {
       console.warn('[handleLogin] Notice during login data hydration:', loginError);
     } finally {
-      if (isLoggingOutRef.current) return;
+      if (loginAborted || isLoggingOutRef.current) {
+        setIsRefreshing(false);
+        return;
+      }
       const loginTs = Date.now();
       lastActivityRef.current = loginTs;
       safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(loginTs));
@@ -1651,17 +1690,38 @@ const App: React.FC = () => {
         window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
       } catch {}
 
+      const nowIso = new Date().toISOString();
+      const outletKeyForReport = user.selectedOutlet!;
+      setAllOutletsData(prev => {
+        const existingOutlet = prev[outletKeyForReport] || {};
+        return {
+          ...prev,
+          [outletKeyForReport]: {
+            ...existingOutlet,
+            ...outletMonthlyData,
+            ...globalData,
+            monthlyData: {
+              ...(existingOutlet.monthlyData || {}),
+              ...outletMonthlyData
+            },
+            lastUpdatedBy: user.email,
+            _lastUpdated: nowIso,
+            _updatedAtMs: Date.now(),
+            isDeleted: false
+          }
+        };
+      });
       setSyncStatus('online');
       setLastSyncInfo({
-        at: new Date().toISOString(),
+        at: nowIso,
         by: user.email,
-        outlet: user.selectedOutlet
+        outlet: outletKeyForReport
       });
-      showToast("Data berhasil disinkronkan ke database server.", "success");
+      showToast("Data berhasil disubmit & langsung terupdate ke seluruh laporan!", "success");
       return true;
     } else {
       setSyncStatus('error');
-      showToast("Gagal melakukan sinkronisasi manual. Periksa koneksi internet Anda.", "error");
+      showToast("Gagal melakukan sinkronisasi data. Periksa koneksi internet Anda.", "error");
       return false;
     }
   }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes]);
@@ -1679,7 +1739,7 @@ const App: React.FC = () => {
         ok = await forceSync();
       }
       if (ok) {
-        showToast(`Data ${featureName} berhasil disubmit & disinkronkan ke server!`, 'success');
+        showToast(`Data ${featureName} berhasil disubmit & langsung terupdate ke seluruh laporan!`, 'success');
       } else {
         showToast(`Data ${featureName} tersimpan di lokal. Sinkronisasi server sedang berjalan.`, 'info');
       }
@@ -1845,9 +1905,29 @@ const App: React.FC = () => {
         if (flushPendingSyncRef.current === flushRunner) {
           flushPendingSyncRef.current = null;
         }
+        const nowIso = new Date().toISOString();
+        setAllOutletsData(prev => {
+          const existingOutlet = prev[targetOutletId] || {};
+          return {
+            ...prev,
+            [targetOutletId]: {
+              ...existingOutlet,
+              ...outletMonthlyData,
+              ...(globalChanged ? changedGlobalFields : {}),
+              monthlyData: {
+                ...(existingOutlet.monthlyData || {}),
+                ...outletMonthlyData
+              },
+              lastUpdatedBy: user.email,
+              _lastUpdated: nowIso,
+              _updatedAtMs: Date.now(),
+              isDeleted: false
+            }
+          };
+        });
         setSyncStatus('online');
         setLastSyncInfo({
-          at: new Date().toISOString(),
+          at: nowIso,
           by: user.email,
           outlet: targetOutletId
         });
@@ -1895,25 +1975,56 @@ const App: React.FC = () => {
     };
   }, [globalData, outletMonthlyData, user.email, user.isLoggedIn, user.selectedOutlet, syncTrigger, persistSyncedHashes, quotaExceededState]);
 
-  // Prevent data loss on refresh if sync is pending
+  // Flush uncommitted data & immediately release outlet/email locks when closing the app or tab
   useEffect(() => {
-      const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-        if (flushPendingSyncRef.current) {
-          flushPendingSyncRef.current().catch(() => {});
-        }
-        flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
-        if (syncStatus === 'syncing') {
-          e.preventDefault();
-          e.returnValue = '';
-        }
-      };
-      
-      const w = safeWindow.obj();
-      if (w) {
-        w.addEventListener('beforeunload', handleBeforeUnload);
-        return () => w.removeEventListener('beforeunload', handleBeforeUnload);
+    const triggerUnloadRelease = () => {
+      if (!user.isLoggedIn) return;
+      const now = Date.now();
+      if (now - unloadReleasedAtRef.current < 1500) return;
+      unloadReleasedAtRef.current = now;
+      releaseLocksOnUnload(user.selectedOutlet, user.email);
+    };
+
+    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
+      if (flushPendingSyncRef.current) {
+        flushPendingSyncRef.current().catch(() => {});
       }
-    }, [syncStatus]);
+      flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
+      triggerUnloadRelease();
+      if (syncStatus === 'syncing') {
+        e.preventDefault();
+        e.returnValue = '';
+      }
+    };
+
+    const handlePageHide = () => {
+      if (flushPendingSyncRef.current) {
+        flushPendingSyncRef.current().catch(() => {});
+      }
+      flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
+      triggerUnloadRelease();
+    };
+
+    const handlePageShow = (e: PageTransitionEvent) => {
+      unloadReleasedAtRef.current = 0;
+      if (e.persisted && user.isLoggedIn && user.selectedOutlet && user.email) {
+        claimOutletLock(user.selectedOutlet, user.email).catch(() => {});
+        claimEmailSessionLock(user.email, user.selectedOutlet).catch(() => {});
+      }
+    };
+
+    const w = safeWindow.obj();
+    if (w) {
+      w.addEventListener('beforeunload', handleBeforeUnload);
+      w.addEventListener('pagehide', handlePageHide);
+      w.addEventListener('pageshow', handlePageShow);
+      return () => {
+        w.removeEventListener('beforeunload', handleBeforeUnload);
+        w.removeEventListener('pagehide', handlePageHide);
+        w.removeEventListener('pageshow', handlePageShow);
+      };
+    }
+  }, [syncStatus, user.isLoggedIn, user.selectedOutlet, user.email]);
 
   // Lightweight connection & quota check (zero redundant Firestore reads to save quota)
   useEffect(() => {
@@ -2275,6 +2386,10 @@ const App: React.FC = () => {
         safeStorage.getItem('BARN_USER_SESSION') ||
         safeStorage.getItem('MANUAL_USER_EMAIL') ||
         '';
+      const outletToRelease =
+        user.selectedOutlet ||
+        safeStorage.getItem('BARN_SELECTED_OUTLET') ||
+        '';
 
       if (flushPendingSyncRef.current) {
         await Promise.race([
@@ -2283,16 +2398,17 @@ const App: React.FC = () => {
         ]);
       }
       await Promise.race([
-        flushPendingOutletSaves(user.selectedOutlet).catch(() => {}),
+        flushPendingOutletSaves(outletToRelease || user.selectedOutlet).catch(() => {}),
         new Promise(resolve => setTimeout(resolve, 1000))
       ]);
 
-      if (emailToRelease) {
-        await Promise.race([
-          releaseEmailSessionLock(emailToRelease).catch(() => {}),
-          new Promise(resolve => setTimeout(resolve, 800))
-        ]);
-      }
+      await Promise.race([
+        Promise.all([
+          outletToRelease ? releaseOutletLock(outletToRelease).catch(() => {}) : Promise.resolve(),
+          emailToRelease ? releaseEmailSessionLock(emailToRelease).catch(() => {}) : Promise.resolve()
+        ]),
+        new Promise(resolve => setTimeout(resolve, 900))
+      ]);
 
       // 1. Complete Firebase sign-out first (with short timeout) so LoginModule does not see stale auth.currentUser
       await Promise.race([
@@ -2331,7 +2447,7 @@ const App: React.FC = () => {
         isLoggingOutRef.current = false;
       }, 800);
     }
-  }, [user.email, showToast]);
+  }, [user.email, user.selectedOutlet, showToast]);
 
   // Auto-logout if there is no user activity for 10 minutes + refresh session lock only on real activity
   useEffect(() => {
@@ -2369,6 +2485,9 @@ const App: React.FC = () => {
       if (user.email && now - lastLockHeartbeat >= 120000) {
         lastLockHeartbeat = now;
         refreshEmailSessionLock(user.email, user.selectedOutlet || 'OUTLET', now).catch(() => {});
+        if (user.selectedOutlet) {
+          refreshOutletLock(user.selectedOutlet, user.email, now).catch(() => {});
+        }
       }
     };
 
@@ -2849,39 +2968,7 @@ const App: React.FC = () => {
             filters={filters}
             onFilterChange={setFilters}
             onHome={() => handleModuleSelect(ModuleType.DASHBOARD)}
-            onRefresh={async () => {
-              setIsRefreshing(true);
-              try {
-                if (flushPendingSyncRef.current) {
-                  await flushPendingSyncRef.current().catch(() => {});
-                }
-                if (user.selectedOutlet) {
-                  await flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
-                }
-                const deltaRes = await syncLatestChangesIfNeeded({
-                  activeOutlet: user.selectedOutlet,
-                  force: true
-                });
-                applyDeltaSyncResult(deltaRes, true);
-                if (activeModule === ModuleType.REGIONAL_REPORT && !(user.isLoggedIn && user.selectedOutlet && user.selectedOutlet !== 'ALL')) {
-                  const fresh = await fetchAllOutletsData();
-                  if (fresh && Object.keys(fresh).length > 0) {
-                    setAllOutletsData(prev => ({ ...prev, ...fresh }));
-                  }
-                }
-                setSyncStatus('online');
-                setLastSyncInfo(prev => ({
-                  at: deltaRes.lastSyncAt || new Date().toISOString(),
-                  by: deltaRes.lastUpdatedBy || prev.by || null,
-                  outlet: deltaRes.lastUpdatedOutlet || prev.outlet || null
-                }));
-                showToast("Data & sinkronisasi sudah paling terupdate dari Firebase!", "success");
-              } catch {
-                showToast("Gagal mengecek update terbaru. Periksa koneksi internet.", "error");
-              } finally {
-                setIsRefreshing(false);
-              }
-            }}
+            onRefresh={() => {}}
             onForceSync={forceSync}
             onAdminToggle={toggleAdminMode}
             onLogout={() => handleLogout('manual')}
