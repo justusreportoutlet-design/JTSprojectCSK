@@ -4,7 +4,6 @@ import {
   initializeFirestore, 
   persistentLocalCache, 
   persistentMultipleTabManager, 
-  CACHE_SIZE_UNLIMITED,
   memoryLocalCache 
 } from "firebase/firestore";
 import { getAuth } from "firebase/auth";
@@ -20,10 +19,10 @@ try {
   firestoreDb = initializeFirestore(
     app,
     {
-      experimentalForceLongPolling: true,
+      experimentalAutoDetectLongPolling: true,
       localCache: persistentLocalCache({
         tabManager: persistentMultipleTabManager(),
-        cacheSizeBytes: CACHE_SIZE_UNLIMITED
+        cacheSizeBytes: 40 * 1024 * 1024
       })
     },
     FIRESTORE_DATABASE_ID
@@ -33,7 +32,7 @@ try {
     firestoreDb = initializeFirestore(
       app,
       {
-        experimentalForceLongPolling: true,
+        experimentalAutoDetectLongPolling: true,
         localCache: memoryLocalCache()
       },
       FIRESTORE_DATABASE_ID

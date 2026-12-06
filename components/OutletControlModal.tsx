@@ -17,8 +17,9 @@ import {
   getStoredCustomSuppliers,
   saveStoredCustomSuppliers
 } from '../constants';
-import { doc, getDoc, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
+import { doc, getDoc, getDocFromServer, setDoc, deleteDoc, serverTimestamp } from 'firebase/firestore';
 import { db } from '../firebase';
+import { bumpSyncManifest } from '../services/cloudService';
 
 interface Props {
   isOpen: boolean;
@@ -151,14 +152,25 @@ export const OutletControlModal: React.FC<Props> = ({
   const [supplierNotesInput, setSupplierNotesInput] = useState('');
   const [supplierToDelete, setSupplierToDelete] = useState<CustomSupplier | null>(null);
 
-  // Load Firestore configurations once when modal opens
+  // Load fresh Firestore configurations whenever modal opens
   useEffect(() => {
+    if (!isOpen) return;
+    let isCancelled = false;
+
+    const readDocFresh = async (docId: string) => {
+      const ref = doc(db, 'system_config', docId);
+      try {
+        return await getDocFromServer(ref);
+      } catch {
+        return await getDoc(ref);
+      }
+    };
+
     const fetchData = async () => {
       try {
         // 1. Fetch outlet_control
-        const outletDocRef = doc(db, 'system_config', 'outlet_control');
-        const outletSnap = await getDoc(outletDocRef);
-        if (outletSnap.exists()) {
+        const outletSnap = await readDocFresh('outlet_control');
+        if (!isCancelled && outletSnap.exists()) {
           const data = outletSnap.data();
           if (Array.isArray(data.outlets) && data.outlets.length > 0) {
             const normalized = getAllOutletConfigs(data.outlets);
@@ -173,9 +185,8 @@ export const OutletControlModal: React.FC<Props> = ({
 
       try {
         // 2. Fetch promo_settings
-        const promoDocRef = doc(db, 'system_config', 'promo_settings');
-        const promoSnap = await getDoc(promoDocRef);
-        if (promoSnap.exists()) {
+        const promoSnap = await readDocFresh('promo_settings');
+        if (!isCancelled && promoSnap.exists()) {
           const data = promoSnap.data();
           setPromoSettings(data as PromoSettings);
           if (Array.isArray(data.customBankPromos) && data.customBankPromos.length > 0) {
@@ -194,9 +205,8 @@ export const OutletControlModal: React.FC<Props> = ({
 
       try {
         // 3. Fetch strategy_catalog
-        const stratDocRef = doc(db, 'system_config', 'strategy_catalog');
-        const stratSnap = await getDoc(stratDocRef);
-        if (stratSnap.exists()) {
+        const stratSnap = await readDocFresh('strategy_catalog');
+        if (!isCancelled && stratSnap.exists()) {
           const data = stratSnap.data();
           if (Array.isArray(data.items) && data.items.length > 0) {
             setStrategyCatalog(data.items);
@@ -209,9 +219,8 @@ export const OutletControlModal: React.FC<Props> = ({
 
       try {
         // 4. Fetch custom_suppliers
-        const supDocRef = doc(db, 'system_config', 'custom_suppliers');
-        const supSnap = await getDoc(supDocRef);
-        if (supSnap.exists()) {
+        const supSnap = await readDocFresh('custom_suppliers');
+        if (!isCancelled && supSnap.exists()) {
           const data = supSnap.data();
           if (Array.isArray(data.suppliers) && data.suppliers.length > 0) {
             setCustomSuppliers(data.suppliers);
@@ -225,9 +234,8 @@ export const OutletControlModal: React.FC<Props> = ({
 
       try {
         // 5. Fetch deactivated_suppliers
-        const deactDocRef = doc(db, 'system_config', 'deactivated_suppliers');
-        const deactSnap = await getDoc(deactDocRef);
-        if (deactSnap.exists()) {
+        const deactSnap = await readDocFresh('deactivated_suppliers');
+        if (!isCancelled && deactSnap.exists()) {
           const data = deactSnap.data();
           if (Array.isArray(data.deactivated)) {
             setDeactivatedSuppliers(data.deactivated);
@@ -243,7 +251,10 @@ export const OutletControlModal: React.FC<Props> = ({
     };
 
     fetchData();
-  }, []);
+    return () => {
+      isCancelled = true;
+    };
+  }, [isOpen]);
 
   useEffect(() => {
     const handleSupChange = (e: any) => {
@@ -297,6 +308,7 @@ export const OutletControlModal: React.FC<Props> = ({
     try {
       const ref = doc(db, 'system_config', 'outlet_control');
       await setDoc(ref, { outlets: updated, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (e) {
       console.warn('[OutletControl] Failed to write outlet to cloud:', e);
     }
@@ -321,6 +333,7 @@ export const OutletControlModal: React.FC<Props> = ({
     try {
       const ref = doc(db, 'system_config', 'outlet_control');
       await setDoc(ref, { outlets: updated, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (e) {
       console.warn('[OutletControl] Failed to delete outlet on cloud:', e);
     }
@@ -397,6 +410,7 @@ export const OutletControlModal: React.FC<Props> = ({
     try {
       const ref = doc(db, 'system_config', 'outlet_control');
       await setDoc(ref, { outlets: updated, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (e) {
       console.warn('[OutletControl] Failed to update outlet on cloud:', e);
     }
@@ -424,6 +438,7 @@ export const OutletControlModal: React.FC<Props> = ({
     try {
       const ref = doc(db, 'system_config', 'outlet_control');
       await setDoc(ref, { outlets: updated, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (e) {
       console.warn('[OutletControl] Failed to toggle outlet active status on cloud:', e);
     }
@@ -459,6 +474,7 @@ export const OutletControlModal: React.FC<Props> = ({
       }
       const configRef = doc(db, 'system_config', 'promo_settings');
       await setDoc(configRef, { ...newSettings, customBankPromos: targetPromoList, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
 
       // Realtime push to all active outlet documents in dashboards collection
       for (const out of activeOnlyOutletConfigs) {
@@ -662,6 +678,7 @@ export const OutletControlModal: React.FC<Props> = ({
       saveStoredStrategyCatalog(newList);
       const catRef = doc(db, 'system_config', 'strategy_catalog');
       await setDoc(catRef, { items: newList, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (err) {
       console.warn('[OutletControl] Sync strategy catalog error:', err);
     }
@@ -762,6 +779,7 @@ export const OutletControlModal: React.FC<Props> = ({
     try {
       const supDocRef = doc(db, 'system_config', 'custom_suppliers');
       await setDoc(supDocRef, { suppliers: newList, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (err) {
       console.warn('[OutletControl] Sync custom suppliers error:', err);
     }
@@ -870,6 +888,7 @@ export const OutletControlModal: React.FC<Props> = ({
       }
       const deactDocRef = doc(db, 'system_config', 'deactivated_suppliers');
       await setDoc(deactDocRef, { deactivated: updatedDeactivated, updatedAt: new Date().toISOString() }, { merge: true });
+      void bumpSyncManifest({ configUpdated: true });
     } catch (err) {
       console.warn('[OutletControl] Sync deactivated suppliers error:', err);
     }

@@ -21,7 +21,63 @@ import { auth, db } from "../firebase";
 import { safeStorage } from "../lib/safeStorage";
 
 import { Notification, Outlet } from "../types";
-import { OUTLETS, normalizeOutletKey, getActiveOutletNames } from "../constants";
+import {
+  OUTLETS,
+  normalizeOutletKey,
+  getActiveOutletNames,
+  getAllOutletConfigs,
+  saveActiveOutletConfigs,
+  saveStoredStrategyCatalog,
+  saveStoredCustomSuppliers
+} from "../constants";
+
+let backendSyncDetected: boolean | null = null;
+
+export function isBackendSyncAvailable(): boolean {
+  if (backendSyncDetected !== null) return backendSyncDetected;
+  try {
+    if (typeof window !== 'undefined' && window.location?.hostname) {
+      const host = window.location.hostname.toLowerCase();
+      if (
+        host.endsWith('.netlify.app') ||
+        host.endsWith('.vercel.app') ||
+        host.endsWith('.web.app') ||
+        host.endsWith('.firebaseapp.com') ||
+        host.endsWith('.pages.dev')
+      ) {
+        backendSyncDetected = false;
+        return false;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  return true;
+}
+
+export async function fetchServerJson<T = any>(url: string, init?: RequestInit): Promise<T | null> {
+  if (!isBackendSyncAvailable()) return null;
+  try {
+    const res = await fetch(url, init);
+    if (res.status === 404 || res.status === 405) {
+      backendSyncDetected = false;
+      return null;
+    }
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json')) {
+      // Static hosts (Netlify/Vercel) often rewrite unknown routes to index.html with status 200
+      if (contentType.includes('text/html')) {
+        backendSyncDetected = false;
+      }
+      return null;
+    }
+    if (!res.ok) return null;
+    backendSyncDetected = true;
+    return (await res.json()) as T;
+  } catch {
+    return null;
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -211,10 +267,11 @@ function checkQuota(): boolean {
   return true;
 }
 
-async function pruneOldNotifications(maxKeep: number = 50): Promise<void> {
+async function pruneOldNotifications(maxKeep: number = 50, force: boolean = false): Promise<void> {
+  if (!force && Math.random() > 0.25) return;
   try {
     const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
-    const q = query(notifRef, orderBy("timestamp", "desc"));
+    const q = query(notifRef, orderBy("timestamp", "desc"), limit(maxKeep + 15));
     const snap = await getDocs(q);
     if (snap.docs.length > maxKeep) {
       const staleDocs = snap.docs.slice(maxKeep);
@@ -258,6 +315,7 @@ export async function pushNotification(user: string, outlet: Outlet, message: st
       timestamp: serverTimestamp()
     });
     await pruneOldNotifications(50);
+    void bumpSyncManifest({ outletId: safeOutlet, email: safeUser, notifUpdated: true });
     return true;
   } catch (error) {
     console.warn('[CloudSync] Notification write warning:', error);
@@ -363,62 +421,66 @@ console.warn = (...args) => {
   originalWarn.apply(console, args);
 };
 
+export async function fetchLatestNotificationsOnce(): Promise<Notification[]> {
+  if (!checkQuota()) return [];
+  try {
+    const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
+    const q = query(notifRef, orderBy("timestamp", "desc"), limit(50));
+    let snap;
+    try {
+      snap = await getDocsFromServer(q);
+    } catch {
+      snap = await getDocs(q);
+    }
+    const rawNotifs: Array<Notification & { _ts: number }> = [];
+    snap.forEach((docSnap) => {
+      const data = docSnap.data();
+      const tsMs = toTimestampMs(data.timestamp);
+      rawNotifs.push({
+        id: docSnap.id,
+        user: data.user,
+        outlet: data.outlet,
+        message: data.message,
+        timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString()),
+        _ts: tsMs
+      });
+    });
+
+    rawNotifs.sort((a, b) => b._ts - a._ts);
+    const isLegacyCamelDumpMsg = (msg: string) =>
+      /^Menyimpan data [a-z][a-zA-Z0-9]*(?:,\s*[a-z][a-zA-Z0-9]*)*$/.test(msg.trim());
+    const seenOutletMsg = new Set<string>();
+    const dedupedNotifs: Notification[] = [];
+    for (const item of rawNotifs) {
+      const trimmedMsg = (item.message || '').trim();
+      if (!trimmedMsg || isLegacyCamelDumpMsg(trimmedMsg)) continue;
+      const outletKey = normalizeOutletKey(item.outlet) || (item.outlet || '').trim().toUpperCase();
+      const msgKey = trimmedMsg.toLowerCase();
+      const dedupKey = `${outletKey}::${msgKey}`;
+      if (seenOutletMsg.has(dedupKey)) continue;
+      seenOutletMsg.add(dedupKey);
+      const { _ts: _ignored, ...cleanNotif } = item;
+      dedupedNotifs.push(cleanNotif);
+      if (dedupedNotifs.length >= 25) break;
+    }
+
+    return dedupedNotifs;
+  } catch {
+    return [];
+  }
+}
+
 export function startNotificationListener(onUpdate: (notifications: Notification[]) => void) {
   if (!checkQuota()) return () => {};
   
   let isSubscribed = true;
-  const fetchNotifsOnce = async () => {
-    if (!isSubscribed) return;
-    try {
-      const notifRef = collection(db, NOTIFICATIONS_COLLECTION);
-      const q = query(notifRef, orderBy("timestamp", "desc"), limit(50));
-      let snap;
-      try {
-        snap = await getDocsFromServer(q);
-      } catch {
-        snap = await getDocs(q);
-      }
-      const rawNotifs: Array<Notification & { _ts: number }> = [];
-      snap.forEach((docSnap) => {
-        const data = docSnap.data();
-        const tsMs = toTimestampMs(data.timestamp);
-        rawNotifs.push({
-          id: docSnap.id,
-          user: data.user,
-          outlet: data.outlet,
-          message: data.message,
-          timestamp: toIsoStringSafe(data.timestamp) || (typeof data.timestamp === 'string' ? data.timestamp : new Date().toISOString()),
-          _ts: tsMs
-        });
-      });
-
-      rawNotifs.sort((a, b) => b._ts - a._ts);
-      const isLegacyCamelDumpMsg = (msg: string) =>
-        /^Menyimpan data [a-z][a-zA-Z0-9]*(?:,\s*[a-z][a-zA-Z0-9]*)*$/.test(msg.trim());
-      const seenOutletMsg = new Set<string>();
-      const dedupedNotifs: Notification[] = [];
-      for (const item of rawNotifs) {
-        const trimmedMsg = (item.message || '').trim();
-        if (!trimmedMsg || isLegacyCamelDumpMsg(trimmedMsg)) continue;
-        const outletKey = normalizeOutletKey(item.outlet) || (item.outlet || '').trim().toUpperCase();
-        const msgKey = trimmedMsg.toLowerCase();
-        const dedupKey = `${outletKey}::${msgKey}`;
-        if (seenOutletMsg.has(dedupKey)) continue;
-        seenOutletMsg.add(dedupKey);
-        const { _ts: _ignored, ...cleanNotif } = item;
-        dedupedNotifs.push(cleanNotif);
-        if (dedupedNotifs.length >= 25) break;
-      }
-
-      if (isSubscribed) {
-        onUpdate(dedupedNotifs);
-      }
-    } catch {
-      // Ignore one-shot notification fetch errors
+  fetchLatestNotificationsOnce().then((dedupedNotifs) => {
+    if (isSubscribed && dedupedNotifs.length > 0) {
+      onUpdate(dedupedNotifs);
+    } else if (isSubscribed) {
+      onUpdate(dedupedNotifs);
     }
-  };
-
-  fetchNotifsOnce();
+  }).catch(() => {});
 
   return () => {
     isSubscribed = false;
@@ -725,6 +787,12 @@ export function unpackOutletDocument(docData: any): any {
   if (docData.promoSettings) filledMonthlyData.promoSettings = docData.promoSettings;
   if (docData.bankingPromos) filledMonthlyData.bankingPromos = docData.bankingPromos;
   if (docData.dailyStrategy) filledMonthlyData.dailyStrategy = docData.dailyStrategy;
+
+  const updatedAtMs = toTimestampMs(docData.updatedAt);
+  if (updatedAtMs > 0) {
+    filledMonthlyData._updatedAtMs = updatedAtMs;
+    filledMonthlyData._lastUpdated = toIsoStringSafe(docData.updatedAt) || new Date(updatedAtMs).toISOString();
+  }
 
   return filledMonthlyData;
 }
@@ -1096,6 +1164,7 @@ async function executeFirestoreWrite(
     }
 
     lastFirestoreWriteByOutlet[outletId] = Date.now();
+    let wroteNotif = false;
     try {
       if (!options?.skipNotification) {
         const explicitMsg = (options?.explicitNotifMessage || '').trim();
@@ -1129,6 +1198,7 @@ async function executeFirestoreWrite(
               message: boundedMsg,
               timestamp: serverTimestamp()
             });
+            wroteNotif = true;
             await pruneOldNotifications(50);
           }
         }
@@ -1136,6 +1206,12 @@ async function executeFirestoreWrite(
     } catch {
       // Do not fail data save if notification write/prune fails
     }
+
+    void bumpSyncManifest({
+      outletId,
+      email: safeEmail,
+      notifUpdated: wroteNotif
+    });
     console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore.`);
     return true;
   } catch (error) {
@@ -1195,21 +1271,22 @@ export async function saveOutletData(
   isPriority: boolean = false,
   options?: SaveOutletOptions
 ): Promise<boolean> {
-  // 1. Save to Cloud Server API (fast cache for same-instance reads)
+  // 1. Optional same-instance server cache (auto-disabled on static Netlify/Vercel hosts)
   let serverSyncSuccess = false;
-  try {
-    const res = await fetch(`/api/sync/outlet/${encodeURIComponent(outletId)}`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json'
-      },
-      body: JSON.stringify({ data, email, extraGlobal })
-    });
-    if (res.ok) {
+  if (isBackendSyncAvailable()) {
+    const sResJson = await fetchServerJson<{ success?: boolean }>(
+      `/api/sync/outlet/${encodeURIComponent(outletId)}`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json'
+        },
+        body: JSON.stringify({ data, email, extraGlobal })
+      }
+    );
+    if (sResJson?.success) {
       serverSyncSuccess = true;
     }
-  } catch (err) {
-    console.warn('[ServerSync] Server endpoint notice:', err);
   }
 
   // 2. Accumulate pending Firestore payload cleanly without losing month fields or earliest baseline
@@ -1306,20 +1383,176 @@ export async function saveUserData(email: string, data: any, outletId?: string):
   }
 }
 
+interface SyncManifestOutletEntry {
+  v: number;
+  at: string;
+  by?: string;
+}
+
+interface SyncManifestDoc {
+  globalVersion?: number;
+  configVersion?: number;
+  notifVersion?: number;
+  lastSyncAt?: string;
+  lastUpdatedBy?: string;
+  lastUpdatedOutlet?: string;
+  outlets?: Record<string, SyncManifestOutletEntry>;
+}
+
+const localManifestBaseline: {
+  globalVersion: number;
+  configVersion: number;
+  notifVersion: number;
+  outletVersions: Record<string, number>;
+  lastCheckAtMs: number;
+  lastSyncAt: string | null;
+  lastUpdatedBy: string | null;
+  lastUpdatedOutlet: string | null;
+} = {
+  globalVersion: 0,
+  configVersion: 0,
+  notifVersion: 0,
+  outletVersions: {},
+  lastCheckAtMs: 0,
+  lastSyncAt: null,
+  lastUpdatedBy: null,
+  lastUpdatedOutlet: null
+};
+
+export function getSyncManifestSnapshot() {
+  return {
+    lastSyncAt: localManifestBaseline.lastSyncAt,
+    lastUpdatedBy: localManifestBaseline.lastUpdatedBy,
+    lastUpdatedOutlet: localManifestBaseline.lastUpdatedOutlet
+  };
+}
+
+export async function bumpSyncManifest(params: {
+  outletId?: string;
+  email?: string;
+  configUpdated?: boolean;
+  notifUpdated?: boolean;
+}): Promise<void> {
+  if (!checkQuota()) return;
+  try {
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const safeEmail = (params.email || 'user').trim().toLowerCase().slice(0, 128) || 'user';
+    const safeOutlet = params.outletId ? (params.outletId.trim().slice(0, 128) || 'OUTLET') : undefined;
+
+    const payload: Record<string, any> = {
+      globalVersion: nowMs,
+      lastSyncAt: nowIso,
+      lastUpdatedBy: safeEmail
+    };
+    if (safeOutlet) {
+      payload.lastUpdatedOutlet = safeOutlet;
+      payload.outlets = {
+        [safeOutlet]: {
+          v: nowMs,
+          at: nowIso,
+          by: safeEmail
+        }
+      };
+      localManifestBaseline.outletVersions[safeOutlet] = Math.max(
+        localManifestBaseline.outletVersions[safeOutlet] || 0,
+        nowMs
+      );
+    }
+    if (params.configUpdated) {
+      payload.configVersion = nowMs;
+      localManifestBaseline.configVersion = Math.max(localManifestBaseline.configVersion, nowMs);
+    }
+    if (params.notifUpdated) {
+      payload.notifVersion = nowMs;
+      localManifestBaseline.notifVersion = Math.max(localManifestBaseline.notifVersion, nowMs);
+    }
+
+    localManifestBaseline.globalVersion = Math.max(localManifestBaseline.globalVersion, nowMs);
+    localManifestBaseline.lastSyncAt = nowIso;
+    localManifestBaseline.lastUpdatedBy = safeEmail;
+    if (safeOutlet) localManifestBaseline.lastUpdatedOutlet = safeOutlet;
+
+    const manifestRef = doc(db, 'system_config', 'sync_manifest');
+    await setDoc(manifestRef, payload, { merge: true });
+  } catch {
+    // Never block caller if manifest bump fails
+  }
+}
+
+export async function fetchSharedSystemConfigsFromServer(forceServer: boolean = true): Promise<{
+  outlets?: any[];
+  customSuppliers?: any[];
+}> {
+  const result: { outlets?: any[]; customSuppliers?: any[] } = {};
+  if (!checkQuota()) return result;
+
+  const readConfigDoc = async (docId: string) => {
+    const ref = doc(db, 'system_config', docId);
+    try {
+      const snap = forceServer ? await getDocFromServer(ref) : await getDoc(ref);
+      return snap.exists() ? snap.data() : null;
+    } catch {
+      try {
+        const snap = await getDoc(ref);
+        return snap.exists() ? snap.data() : null;
+      } catch {
+        return null;
+      }
+    }
+  };
+
+  const [outletData, promoData, stratData, supData, deactData] = await Promise.all([
+    readConfigDoc('outlet_control'),
+    readConfigDoc('promo_settings'),
+    readConfigDoc('strategy_catalog'),
+    readConfigDoc('custom_suppliers'),
+    readConfigDoc('deactivated_suppliers')
+  ]);
+
+  try {
+    if (outletData && Array.isArray(outletData.outlets) && outletData.outlets.length > 0) {
+      const normalized = getAllOutletConfigs(outletData.outlets);
+      saveActiveOutletConfigs(normalized);
+      result.outlets = normalized;
+    }
+  } catch {}
+
+  try {
+    if (promoData && typeof window !== 'undefined') {
+      localStorage.setItem('APP_PROMO_SETTINGS', JSON.stringify(promoData));
+      window.dispatchEvent(new CustomEvent('appPromoSettingsChanged', { detail: promoData }));
+    }
+  } catch {}
+
+  try {
+    if (stratData && Array.isArray(stratData.items) && stratData.items.length > 0) {
+      saveStoredStrategyCatalog(stratData.items);
+    }
+  } catch {}
+
+  try {
+    if (supData && Array.isArray(supData.suppliers)) {
+      saveStoredCustomSuppliers(supData.suppliers);
+      result.customSuppliers = supData.suppliers;
+    }
+  } catch {}
+
+  try {
+    if (deactData && Array.isArray(deactData.deactivated) && typeof window !== 'undefined') {
+      localStorage.setItem('APP_DEACTIVATED_SUPPLIERS', JSON.stringify(deactData.deactivated));
+      window.dispatchEvent(new CustomEvent('appDeactivatedSuppliersChanged', { detail: deactData.deactivated }));
+    }
+  } catch {}
+
+  return result;
+}
+
 async function fetchSingleOutletCombined(outletId: string): Promise<{ data: any; timestampMs: number } | null> {
   const fetchServer = async () => {
-    try {
-      const sRes = await fetch(`/api/sync/outlet/${encodeURIComponent(outletId)}`);
-      if (sRes.ok) {
-        const sJson = await sRes.json();
-        if (sJson?.outlet) {
-          return sJson.outlet;
-        }
-      }
-    } catch (e) {
-      console.warn('[ServerSync] Server fetch notice:', e);
-    }
-    return null;
+    if (!isBackendSyncAvailable()) return null;
+    const sJson = await fetchServerJson<{ outlet?: any }>(`/api/sync/outlet/${encodeURIComponent(outletId)}`);
+    return sJson?.outlet || null;
   };
 
   const fetchFirestore = async () => {
@@ -1343,29 +1576,36 @@ async function fetchSingleOutletCombined(outletId: string): Promise<{ data: any;
     return null;
   };
 
-  const [serverRaw, cloudRaw] = await Promise.all([fetchServer(), fetchFirestore()]);
+  const [cloudRaw, serverRaw] = await Promise.all([fetchFirestore(), fetchServer()]);
   if (!serverRaw && !cloudRaw) return null;
 
   const serverMs = toTimestampMs(serverRaw?.updatedAt);
   const cloudMs = toTimestampMs(cloudRaw?.updatedAt);
 
-  const serverUnpacked = serverRaw ? unpackOutletDocument(serverRaw) : null;
   const cloudUnpacked = cloudRaw ? unpackOutletDocument(cloudRaw) : null;
+  const serverUnpacked = serverRaw ? unpackOutletDocument(serverRaw) : null;
 
-  if (cloudUnpacked && serverUnpacked) {
-    if (cloudMs >= serverMs) {
-      return { data: mergeDeep(serverUnpacked, cloudUnpacked), timestampMs: cloudMs };
-    }
-    return { data: mergeDeep(cloudUnpacked, serverUnpacked), timestampMs: serverMs };
-  }
+  // Firestore is ALWAYS authoritative across Netlify, Vercel, and Cloud Run.
+  // Only fall back to local server cache if Firestore doc is missing or server timestamp is strictly newer (>1s).
   if (cloudUnpacked) {
+    if (cloudMs > 0) {
+      localManifestBaseline.outletVersions[outletId] = Math.max(
+        localManifestBaseline.outletVersions[outletId] || 0,
+        cloudMs
+      );
+    }
+    if (serverUnpacked && serverMs > cloudMs + 1000) {
+      return { data: mergeDeep(cloudUnpacked, serverUnpacked), timestampMs: serverMs };
+    }
     return { data: cloudUnpacked, timestampMs: cloudMs };
   }
+
   return { data: serverUnpacked, timestampMs: serverMs };
 }
 
 export async function fetchUserData(email: string, outletId?: string): Promise<any | null> {
-  const cacheKey = `BARN_OFFLINE_CACHE_${email.toLowerCase()}_${outletId || 'ALL'}`;
+  const outletCacheKey = `BARN_OFFLINE_CACHE_OUTLET_${outletId || 'ALL'}`;
+  const legacyCacheKey = `BARN_OFFLINE_CACHE_${email.toLowerCase()}_${outletId || 'ALL'}`;
   let combinedData: any = {};
 
   if (outletId) {
@@ -1376,7 +1616,7 @@ export async function fetchUserData(email: string, outletId?: string): Promise<a
   }
 
   if (Object.keys(combinedData).length === 0) {
-    const cached = safeStorage.getItem(cacheKey);
+    const cached = safeStorage.getItem(outletCacheKey) || safeStorage.getItem(legacyCacheKey);
     if (cached) {
       try {
         return JSON.parse(cached);
@@ -1386,7 +1626,7 @@ export async function fetchUserData(email: string, outletId?: string): Promise<a
   }
 
   try {
-    safeStorage.setItem(cacheKey, JSON.stringify(combinedData));
+    safeStorage.setItem(outletCacheKey, JSON.stringify(combinedData));
   } catch (cacheErr) {}
 
   return combinedData;
@@ -1398,16 +1638,10 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
   const timestampById: Record<string, number> = {};
 
   const fetchServerAll = async () => {
-    try {
-      const sRes = await fetch('/api/sync/all-outlets');
-      if (sRes.ok) {
-        const sJson = await sRes.json();
-        if (sJson?.outlets && typeof sJson.outlets === 'object') {
-          return sJson.outlets as Record<string, any>;
-        }
-      }
-    } catch (err) {
-      console.warn('[ServerSync] Fetch all outlets notice:', err);
+    if (!isBackendSyncAvailable()) return null;
+    const sJson = await fetchServerJson<{ outlets?: Record<string, any> }>('/api/sync/all-outlets');
+    if (sJson?.outlets && typeof sJson.outlets === 'object') {
+      return sJson.outlets;
     }
     return null;
   };
@@ -1436,7 +1670,7 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
     }
   };
 
-  const [serverOutlets, firestoreOutlets] = await Promise.all([fetchServerAll(), fetchFirestoreAll()]);
+  const [firestoreOutlets, serverOutlets] = await Promise.all([fetchFirestoreAll(), fetchServerAll()]);
 
   // Helper to resolve canonical key across configured active outlets, OUTLETS, and aliases (e.g. SH ALSUT -> SH ALAM SUTERA)
   const knownOutletNames = Array.from(new Set([...getActiveOutletNames(), ...OUTLETS]));
@@ -1450,26 +1684,6 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
     });
     return matchedKnown || trimmed;
   };
-
-  if (serverOutlets) {
-    Object.entries(serverOutlets).forEach(([rawId, data]: [string, any]) => {
-      if (!data) return;
-      const id = resolveCanonicalId(rawId);
-      const ms = toTimestampMs(data.updatedAt);
-      const filled = unpackOutletDocument(data);
-      const existing = results[id];
-      const existingMs = timestampById[id] || 0;
-      if (!existing || ms >= existingMs) {
-        results[id] = {
-          ...(existing ? mergeDeep(existing, filled) : filled),
-          isDeleted: Boolean(data.isDeleted),
-          _googleReview: data.googleReview || existing?._googleReview || null,
-          _lastUpdated: toIsoStringSafe(data.updatedAt) || existing?._lastUpdated || null
-        };
-        timestampById[id] = ms;
-      }
-    });
-  }
 
   if (firestoreOutlets) {
     Object.entries(firestoreOutlets).forEach(([rawId, data]: [string, any]) => {
@@ -1486,17 +1700,42 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
           ...(existing ? mergeDeep(existing, filled) : filled),
           isDeleted: Boolean(data.isDeleted),
           _googleReview: data.googleReview || existing?._googleReview || null,
-          _lastUpdated: cloudIso || existing?._lastUpdated || null
+          _lastUpdated: cloudIso || existing?._lastUpdated || null,
+          _updatedAtMs: cloudMs
         };
         timestampById[id] = cloudMs;
-      } else {
-        // Even if server is newer, backfill any months/fields missing from server snapshot
+        if (cloudMs > 0) {
+          localManifestBaseline.outletVersions[id] = Math.max(
+            localManifestBaseline.outletVersions[id] || 0,
+            cloudMs
+          );
+          localManifestBaseline.outletVersions[rawId] = Math.max(
+            localManifestBaseline.outletVersions[rawId] || 0,
+            cloudMs
+          );
+        }
+      }
+    });
+  }
+
+  if (serverOutlets) {
+    Object.entries(serverOutlets).forEach(([rawId, data]: [string, any]) => {
+      if (!data) return;
+      const id = resolveCanonicalId(rawId);
+      const ms = toTimestampMs(data.updatedAt);
+      const existing = results[id];
+      const existingMs = timestampById[id] || 0;
+      // Only fill missing outlets or genuinely newer local buffer (>1s newer than Firestore)
+      if (!existing || ms > existingMs + 1000) {
+        const filled = unpackOutletDocument(data);
         results[id] = {
-          ...mergeDeep(filled, existing),
-          isDeleted: existing.isDeleted ?? Boolean(data.isDeleted),
-          _googleReview: existing._googleReview || data.googleReview || null,
-          _lastUpdated: existing._lastUpdated || cloudIso || null
+          ...(existing ? mergeDeep(existing, filled) : filled),
+          isDeleted: Boolean(data.isDeleted),
+          _googleReview: data.googleReview || existing?._googleReview || null,
+          _lastUpdated: toIsoStringSafe(data.updatedAt) || existing?._lastUpdated || null,
+          _updatedAtMs: ms
         };
+        timestampById[id] = ms;
       }
     });
   }
@@ -1505,6 +1744,14 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
     try {
       safeStorage.setItem(cacheKey, JSON.stringify(results));
     } catch {}
+    const newestIso = Object.values(results)
+      .map((r: any) => r?._lastUpdated)
+      .filter(Boolean)
+      .sort()
+      .pop();
+    if (newestIso && (!localManifestBaseline.lastSyncAt || newestIso > localManifestBaseline.lastSyncAt)) {
+      localManifestBaseline.lastSyncAt = newestIso;
+    }
     return results;
   }
 
@@ -1513,6 +1760,158 @@ export async function fetchAllOutletsData(): Promise<Record<string, any> | null>
     try { return JSON.parse(cached); } catch {}
   }
   return results;
+}
+
+export async function syncLatestChangesIfNeeded(params?: {
+  activeOutlet?: string;
+  force?: boolean;
+  minIntervalMs?: number;
+}): Promise<{
+  checked: boolean;
+  updated: boolean;
+  changedOutlets: Record<string, any>;
+  configsUpdated: boolean;
+  customSuppliers?: any[];
+  notifications?: Notification[];
+  lastSyncAt: string | null;
+  lastUpdatedBy: string | null;
+  lastUpdatedOutlet: string | null;
+}> {
+  const force = Boolean(params?.force);
+  const minIntervalMs = params?.minIntervalMs ?? 30000;
+  const now = Date.now();
+
+  if (!force && now - localManifestBaseline.lastCheckAtMs < minIntervalMs) {
+    return {
+      checked: false,
+      updated: false,
+      changedOutlets: {},
+      configsUpdated: false,
+      lastSyncAt: localManifestBaseline.lastSyncAt,
+      lastUpdatedBy: localManifestBaseline.lastUpdatedBy,
+      lastUpdatedOutlet: localManifestBaseline.lastUpdatedOutlet
+    };
+  }
+
+  localManifestBaseline.lastCheckAtMs = now;
+  const changedOutlets: Record<string, any> = {};
+  let configsUpdated = false;
+  let customSuppliers: any[] | undefined;
+  let notifications: Notification[] | undefined;
+
+  try {
+    const manifestRef = doc(db, 'system_config', 'sync_manifest');
+    let snap;
+    try {
+      snap = await getDocFromServer(manifestRef);
+    } catch {
+      snap = await getDoc(manifestRef);
+    }
+
+    const m: SyncManifestDoc = snap.exists() ? (snap.data() as SyncManifestDoc) : {};
+    const manifestGlobalV = Number(m.globalVersion || 0);
+    const manifestConfigV = Number(m.configVersion || 0);
+    const manifestNotifV = Number(m.notifVersion || 0);
+    const manifestOutlets = m.outlets || {};
+
+    const changedIds = new Set<string>();
+    Object.entries(manifestOutlets).forEach(([oid, entry]) => {
+      const v = Number(entry?.v || 0);
+      const localV = localManifestBaseline.outletVersions[oid] || 0;
+      if (v > localV || (force && params?.activeOutlet && oid.toUpperCase() === params.activeOutlet.toUpperCase() && v >= localV)) {
+        changedIds.add(oid);
+      }
+    });
+
+    if (force && params?.activeOutlet && changedIds.size === 0) {
+      changedIds.add(params.activeOutlet);
+    }
+
+    const needConfigs = manifestConfigV > localManifestBaseline.configVersion || (force && localManifestBaseline.configVersion === 0);
+    const needNotifs = manifestNotifV > localManifestBaseline.notifVersion || force;
+
+    const tasks: Promise<void>[] = [];
+
+    if (changedIds.size > 0) {
+      const knownOutletNames = Array.from(new Set([...getActiveOutletNames(), ...OUTLETS]));
+      const resolveCanonicalId = (rawId: string): string => {
+        const trimmed = rawId.trim();
+        const normRaw = normalizeOutletKey(trimmed);
+        return knownOutletNames.find(o => {
+          const upO = o.toUpperCase();
+          const upRaw = trimmed.toUpperCase();
+          return upO === upRaw || upO === `SH ${upRaw}` || (normRaw && normalizeOutletKey(o) === normRaw);
+        }) || trimmed;
+      };
+
+      Array.from(changedIds).forEach((oid) => {
+        tasks.push(
+          fetchSingleOutletCombined(oid).then((res) => {
+            if (res?.data) {
+              const canon = resolveCanonicalId(oid);
+              changedOutlets[canon] = res.data;
+              const entryV = Number(manifestOutlets[oid]?.v || res.timestampMs || Date.now());
+              localManifestBaseline.outletVersions[oid] = entryV;
+              localManifestBaseline.outletVersions[canon] = entryV;
+            }
+          }).catch(() => {})
+        );
+      });
+    }
+
+    if (needConfigs) {
+      tasks.push(
+        fetchSharedSystemConfigsFromServer(true).then((cfgRes) => {
+          configsUpdated = true;
+          if (cfgRes.customSuppliers) customSuppliers = cfgRes.customSuppliers;
+          localManifestBaseline.configVersion = Math.max(localManifestBaseline.configVersion, manifestConfigV || Date.now());
+        }).catch(() => {})
+      );
+    }
+
+    if (needNotifs) {
+      tasks.push(
+        fetchLatestNotificationsOnce().then((list) => {
+          notifications = list;
+          localManifestBaseline.notifVersion = Math.max(localManifestBaseline.notifVersion, manifestNotifV || Date.now());
+        }).catch(() => {})
+      );
+    }
+
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+
+    if (manifestGlobalV > localManifestBaseline.globalVersion) {
+      localManifestBaseline.globalVersion = manifestGlobalV;
+    }
+    if (m.lastSyncAt) localManifestBaseline.lastSyncAt = m.lastSyncAt;
+    else if (!localManifestBaseline.lastSyncAt) localManifestBaseline.lastSyncAt = new Date().toISOString();
+    if (m.lastUpdatedBy) localManifestBaseline.lastUpdatedBy = m.lastUpdatedBy;
+    if (m.lastUpdatedOutlet) localManifestBaseline.lastUpdatedOutlet = m.lastUpdatedOutlet;
+
+    return {
+      checked: true,
+      updated: Object.keys(changedOutlets).length > 0 || configsUpdated || Boolean(notifications),
+      changedOutlets,
+      configsUpdated,
+      customSuppliers,
+      notifications,
+      lastSyncAt: localManifestBaseline.lastSyncAt,
+      lastUpdatedBy: localManifestBaseline.lastUpdatedBy || null,
+      lastUpdatedOutlet: localManifestBaseline.lastUpdatedOutlet || null
+    };
+  } catch {
+    return {
+      checked: true,
+      updated: false,
+      changedOutlets: {},
+      configsUpdated: false,
+      lastSyncAt: localManifestBaseline.lastSyncAt,
+      lastUpdatedBy: localManifestBaseline.lastUpdatedBy,
+      lastUpdatedOutlet: localManifestBaseline.lastUpdatedOutlet
+    };
+  }
 }
 
 export function startAllOutletsListener(onUpdate: (data: Record<string, any>) => void) {

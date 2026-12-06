@@ -6,6 +6,7 @@ import {
   orderBy, 
   limit, 
   getDoc,
+  getDocFromServer,
   addDoc, 
   setDoc, 
   doc, 
@@ -13,11 +14,18 @@ import {
   Timestamp,
   deleteDoc,
   where,
-  getDocs
+  getDocs,
+  getDocsFromServer
 } from 'firebase/firestore';
 import { motion, AnimatePresence } from 'motion/react';
 import { ChatMessage, Presence, Outlet } from '../types';
-import { handleFirestoreError, OperationType, isQuotaExceeded } from '../services/cloudService';
+import {
+  handleFirestoreError,
+  OperationType,
+  isQuotaExceeded,
+  isBackendSyncAvailable,
+  fetchServerJson
+} from '../services/cloudService';
 
 interface Props {
   user: { email: string; selectedOutlet?: Outlet };
@@ -197,16 +205,14 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
     };
   }, [globalData, outletMonthlyData, filters?.month]);
 
-  // Synchronize dynamic settings with global server config & Firestore so that they are shared across users in real-time.
+  // Synchronize dynamic settings with global server config & Firestore so that they are shared across users.
   const updateSystemConfig = async (updates: { maxDailyInputs?: number; onlineTimeLimit?: number; maxOnlineUsers?: number }) => {
-    try {
-      await fetch('/api/sync/system-config', {
+    if (isBackendSyncAvailable()) {
+      await fetchServerJson('/api/sync/system-config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(updates)
       });
-    } catch (e) {
-      // Fallback
     }
 
     if (!auth.currentUser || isQuotaExceeded()) return;
@@ -223,64 +229,65 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
   };
 
   useEffect(() => {
-    // 1. Fetch from high-speed Server API first
-    const fetchServerConfig = async () => {
-      try {
-        const res = await fetch('/api/sync/system-config');
-        if (res.ok) {
-          const json = await res.json();
-          if (json.config) {
-            if (json.config.maxDailyInputs !== undefined) {
-              setMaxDailyInputs(json.config.maxDailyInputs);
-              localStorage.setItem('MAX_DAILY_INPUT_LIMIT', json.config.maxDailyInputs.toString());
-            }
-            if (json.config.onlineTimeLimit !== undefined) {
-              setOnlineTimeLimit(json.config.onlineTimeLimit);
-              localStorage.setItem('ONLINE_TIME_LIMIT', json.config.onlineTimeLimit.toString());
-            }
-            if (json.config.maxOnlineUsers !== undefined) {
-              setMaxOnlineUsers(json.config.maxOnlineUsers);
-              localStorage.setItem('MAX_ONLINE_USERS', json.config.maxOnlineUsers.toString());
-            }
-          }
-        }
-      } catch (e) {}
+    let isCancelled = false;
+
+    const applyConfigData = (cfg: any) => {
+      if (!cfg || isCancelled) return;
+      if (cfg.maxDailyInputs !== undefined) {
+        setMaxDailyInputs(cfg.maxDailyInputs);
+        try { localStorage.setItem('MAX_DAILY_INPUT_LIMIT', cfg.maxDailyInputs.toString()); } catch {}
+      }
+      if (cfg.onlineTimeLimit !== undefined) {
+        setOnlineTimeLimit(cfg.onlineTimeLimit);
+        try { localStorage.setItem('ONLINE_TIME_LIMIT', cfg.onlineTimeLimit.toString()); } catch {}
+      }
+      if (cfg.maxOnlineUsers !== undefined) {
+        setMaxOnlineUsers(cfg.maxOnlineUsers);
+        try { localStorage.setItem('MAX_ONLINE_USERS', cfg.maxOnlineUsers.toString()); } catch {}
+      }
     };
-    fetchServerConfig();
 
-    if (isQuotaExceeded()) return;
+    const fetchConfig = async () => {
+      if (isBackendSyncAvailable()) {
+        const json = await fetchServerJson<{ config?: any }>('/api/sync/system-config');
+        if (json?.config) applyConfigData(json.config);
+      }
 
-    try {
-      const configRef = doc(db, 'system_data', 'system_config');
-      getDoc(configRef).then((snapshot) => {
-        if (snapshot.exists()) {
-          const data = snapshot.data();
-          if (data.maxDailyInputs !== undefined) {
-            setMaxDailyInputs(data.maxDailyInputs);
-            localStorage.setItem('MAX_DAILY_INPUT_LIMIT', data.maxDailyInputs.toString());
-          }
-          if (data.onlineTimeLimit !== undefined) {
-            setOnlineTimeLimit(data.onlineTimeLimit);
-            localStorage.setItem('ONLINE_TIME_LIMIT', data.onlineTimeLimit.toString());
-          }
-          if (data.maxOnlineUsers !== undefined) {
-            setMaxOnlineUsers(data.maxOnlineUsers);
-            localStorage.setItem('MAX_ONLINE_USERS', data.maxOnlineUsers.toString());
-          }
+      if (isQuotaExceeded()) return;
+      try {
+        const configRef = doc(db, 'system_data', 'system_config');
+        let snapshot;
+        try {
+          snapshot = await getDocFromServer(configRef);
+        } catch {
+          snapshot = await getDoc(configRef);
         }
-      }).catch(() => {});
-    } catch (e) {}
+        if (snapshot.exists()) {
+          applyConfigData(snapshot.data());
+        }
+      } catch {}
+    };
+
+    fetchConfig();
+    return () => {
+      isCancelled = true;
+    };
   }, []);
 
-  // Heartbeat/Presence Logic (Server API primary, completely eliminates 10,000+ daily Firestore writes!)
+  // Heartbeat/Presence Logic:
+  // - On backend hosts (Cloud Run / dev), use /api/presence every 60s (0 Firestore cost).
+  // - On static hosts (Netlify/Vercel), write Firestore presence once on mount + every 3 minutes ONLY when visible.
   useEffect(() => {
     if (!user.email) return;
 
     const uid = auth.currentUser?.uid || user.email.toLowerCase();
+    const hasBackend = isBackendSyncAvailable();
 
     const updatePresence = async () => {
-      try {
-        await fetch('/api/presence', {
+      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
+
+      if (hasBackend) {
+        const res = await fetchServerJson('/api/presence', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -289,73 +296,80 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
             outlet: user.selectedOutlet || 'UNKNOWN'
           })
         });
-      } catch (err) {
-        // Fallback to Firestore only if server endpoint fails and quota allows
-        if (auth.currentUser && !isQuotaExceeded()) {
-          try {
-            const presenceRef = doc(db, 'presence', uid);
-            await setDoc(presenceRef, {
-              uid,
-              email: auth.currentUser.email || user.email || 'anonymous',
-              outlet: user.selectedOutlet || 'UNKNOWN',
-              lastSeen: new Date().toISOString(),
-              timestamp: serverTimestamp()
-            }, { merge: true });
-          } catch {}
-        }
+        if (res) return;
+      }
+
+      if (auth.currentUser && !isQuotaExceeded()) {
+        try {
+          const presenceRef = doc(db, 'presence', uid);
+          await setDoc(presenceRef, {
+            uid,
+            email: auth.currentUser.email || user.email || 'anonymous',
+            outlet: user.selectedOutlet || 'UNKNOWN',
+            lastSeen: new Date().toISOString(),
+            timestamp: serverTimestamp()
+          }, { merge: true });
+        } catch {}
       }
     };
 
     updatePresence();
-    const interval = setInterval(updatePresence, 45000); // Every 45s to server (0 database writes!)
+    const interval = setInterval(updatePresence, hasBackend ? 60000 : 180000);
 
     return () => {
       clearInterval(interval);
     };
   }, [user.email, user.selectedOutlet, auth.currentUser?.uid]);
 
-  // Listen to Online Users via Server API (eliminates continuous document snapshot reads!)
+  // Fetch Online Users cleanly without 15s Firestore polling loops on static Netlify/Vercel hosts
   useEffect(() => {
     if (!user.email) return;
 
-    const fetchOnlineUsers = async () => {
-      try {
-        const res = await fetch('/api/presence');
-        if (res.ok) {
-          const data = await res.json();
-          if (Array.isArray(data.users)) {
-            setOnlineUsers(data.users as Presence[]);
-            return;
-          }
-        }
-      } catch (e) {}
+    let isCancelled = false;
+    const hasBackend = isBackendSyncAvailable();
 
-      // Fallback: If server failed and quota allows, query Firestore presence
+    const fetchOnlineUsers = async () => {
+      if (hasBackend) {
+        const data = await fetchServerJson<{ users?: Presence[] }>('/api/presence');
+        if (!isCancelled && Array.isArray(data?.users)) {
+          setOnlineUsers(data.users as Presence[]);
+          return;
+        }
+      }
+
       if (auth.currentUser && !isQuotaExceeded()) {
         try {
-          const q = query(collection(db, 'presence'));
-          const snapshot = await getDocs(q);
+          const q = query(collection(db, 'presence'), limit(30));
+          let snapshot;
+          try {
+            snapshot = await getDocsFromServer(q);
+          } catch {
+            snapshot = await getDocs(q);
+          }
           const users: Presence[] = [];
           const now = Date.now();
           const thresholdAgo = now - onlineTimeLimit * 60 * 1000;
-          snapshot.forEach((doc) => {
-            const data = doc.data();
+          snapshot.forEach((docSnap) => {
+            const data = docSnap.data();
             const lastSeenTime = data.lastSeen ? new Date(data.lastSeen).getTime() : 0;
             if (lastSeenTime > thresholdAgo) {
               users.push(data as Presence);
             }
           });
-          setOnlineUsers(users);
+          if (!isCancelled) setOnlineUsers(users);
         } catch {}
       }
     };
 
     fetchOnlineUsers();
-    const interval = setInterval(fetchOnlineUsers, 15000); // Poll server every 15s (zero quota cost)
-    return () => clearInterval(interval);
-  }, [user.email, auth.currentUser?.uid, onlineTimeLimit]);
+    const interval = hasBackend ? setInterval(fetchOnlineUsers, 30000) : null;
+    return () => {
+      isCancelled = true;
+      if (interval) clearInterval(interval);
+    };
+  }, [user.email, auth.currentUser?.uid, onlineTimeLimit, isChatOpen]);
 
-  // Fetch Chat Messages only when chat is open (zero background token waste when closed)
+  // Fetch Chat Messages only when chat drawer is actively open (0 reads when closed)
   useEffect(() => {
     if (!isChatOpen || !user.email) return;
 
@@ -368,12 +382,17 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
           orderBy('serverTime', 'desc'),
           limit(30)
         );
-        const snapshot = await getDocs(q);
+        let snapshot;
+        try {
+          snapshot = await getDocsFromServer(q);
+        } catch {
+          snapshot = await getDocs(q);
+        }
         const msgs: ChatMessage[] = [];
-        snapshot.forEach((doc) => {
-          const data = doc.data();
+        snapshot.forEach((docSnap) => {
+          const data = docSnap.data();
           msgs.push({ 
-            id: doc.id, 
+            id: docSnap.id, 
             ...data,
             timestamp: data.serverTime?.toDate ? data.serverTime.toDate().toISOString() : (data.timestamp || new Date().toISOString())
           } as ChatMessage);
@@ -381,13 +400,13 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
         if (isSubscribed) {
           setMessages(msgs.reverse());
         }
-      } catch (err) {
+      } catch {
         // Ignore background chat fetch error
       }
     };
 
     fetchChatMessages();
-    const interval = setInterval(fetchChatMessages, 8000); // Poll every 8s while chat modal is actively open
+    const interval = setInterval(fetchChatMessages, 12000);
 
     return () => {
       isSubscribed = false;
@@ -450,20 +469,20 @@ const RealtimeFeatures: React.FC<Props> = ({ user, isAdmin, globalData, outletMo
                     {onlineUsers.length} Online
                   </div>
                   <span className="text-[7px] text-slate-400 font-bold uppercase tracking-tighter mt-0.5">
-                    Firebase Realtime
+                    Firebase Cloud
                   </span>
                 </div>
               </div>
 
-              {/* Realtime Data Status */}
+              {/* Sync Data Status */}
               <div className="flex items-center gap-2 shrink-0">
                 <i className="fas fa-database text-[10px] text-indigo-400"></i>
                 <div className="flex flex-col">
                   <div className="text-[9px] font-black uppercase tracking-wider text-indigo-400 leading-none">
-                    Firebase Terhubung
+                    Sync Cepat & Terupdate
                   </div>
                   <span className="text-[7px] text-slate-400 font-bold uppercase tracking-tighter mt-0.5">
-                    Input & Lihat Data Aktif
+                    Hemat Kuota Harian
                   </span>
                 </div>
               </div>

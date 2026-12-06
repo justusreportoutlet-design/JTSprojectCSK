@@ -16,6 +16,8 @@ interface Props {
   isAdmin: boolean;
   user: { email: string; selectedOutlet?: string };
   syncStatus: SyncStatus;
+  lastSyncAt?: string | null;
+  lastUpdatedBy?: string | null;
   isRefreshing?: boolean;
   notifications: Notification[];
   toast?: { message: string; type: 'success' | 'error' | 'info' } | null;
@@ -26,7 +28,7 @@ interface Props {
 const Header: React.FC<Props> = ({ 
   filters, onFilterChange, onHome, 
   onRefresh, onForceSync, onAdminToggle, onLogout, onShare, onModuleSelect, activeModule, isAdmin, 
-  user, syncStatus, isRefreshing, notifications, toast,
+  user, syncStatus, lastSyncAt, lastUpdatedBy, isRefreshing, notifications, toast,
   onSidebarToggle, showSidebarToggle
 }) => {
   const [currentNotifIndex, setCurrentNotifIndex] = useState(0);
@@ -104,16 +106,34 @@ const Header: React.FC<Props> = ({
     "Juli", "Agustus", "September", "Oktober", "November", "Desember"
   ];
 
+  const formattedSyncTime = useMemo(() => {
+    if (!lastSyncAt) return '';
+    const d = new Date(lastSyncAt);
+    if (Number.isNaN(d.getTime())) return '';
+    return d.toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
+  }, [lastSyncAt]);
+
   const getStatusConfig = () => {
-    switch(syncStatus) {
-      case 'syncing': return { icon: 'fa-cloud-upload-alt animate-pulse', color: 'text-emerald-400', label: 'Online' };
-      case 'offline': return { icon: 'fa-plane', color: 'text-slate-500', label: 'Offline' };
-      case 'error': return { icon: 'fa-exclamation-circle', color: 'text-red-500', label: 'Err' };
-      default: return { icon: 'fa-cloud', color: 'text-emerald-500', label: 'Online' };
+    switch (syncStatus) {
+      case 'syncing':
+        return { icon: 'fa-cloud-upload-alt animate-pulse', color: 'text-amber-300', label: 'Menyimpan...' };
+      case 'offline':
+        return { icon: 'fa-plane', color: 'text-slate-500', label: 'Offline' };
+      case 'error':
+        return { icon: 'fa-exclamation-circle', color: 'text-red-400', label: 'Gangguan Sync' };
+      default:
+        return {
+          icon: 'fa-check-circle',
+          color: 'text-emerald-400',
+          label: formattedSyncTime ? `Terupdate • ${formattedSyncTime}` : 'Terupdate'
+        };
     }
   };
 
   const status = getStatusConfig();
+  const syncTooltip = lastSyncAt
+    ? `Sync Firebase Tercepat (${formattedSyncTime})${lastUpdatedBy ? ` • Update terakhir oleh ${lastUpdatedBy}` : ''} — Klik untuk cek update`
+    : 'Klik untuk cek data terbaru dari Firebase Cloud';
 
   return (
     <div className="flex flex-col gap-1 mb-4">
@@ -276,9 +296,14 @@ const Header: React.FC<Props> = ({
             <div className="text-right">
               <div className="text-[8px] font-black text-white uppercase leading-none truncate max-w-[80px] md:max-w-[120px]">{(user.email || '').split('@')[0]}</div>
               <div className="text-[7px] font-black text-indigo-400 uppercase leading-none mt-1 truncate max-w-[80px] md:max-w-[120px]">{user.selectedOutlet || 'No Outlet'}</div>
-              <div className={`text-[7px] font-bold ${status.color} uppercase flex items-center gap-1 mt-1 justify-end`}>
+              <button
+                type="button"
+                onClick={onRefresh}
+                title={syncTooltip}
+                className={`text-[7px] font-bold ${status.color} uppercase flex items-center gap-1 mt-1 justify-end hover:underline cursor-pointer`}
+              >
                 <i className={`fas ${status.icon} text-[6px]`}></i> {status.label}
-              </div>
+              </button>
             </div>
             <div className="w-7 h-7 rounded-lg bg-indigo-600 flex items-center justify-center text-[9px] font-black shadow-lg shrink-0">
               {user.email.charAt(0).toUpperCase()}
