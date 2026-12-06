@@ -1034,6 +1034,10 @@ async function executeFirestoreWrite(
   options?: SaveOutletOptions
 ): Promise<boolean> {
   if (!checkQuota()) return false;
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    console.warn(`[CloudSync] Offline - Firestore write aborted for ${outletId} so local draft remains saved.`);
+    return false;
+  }
 
   if (!auth.currentUser) {
     try {
@@ -1190,14 +1194,32 @@ async function executeFirestoreWrite(
       return cleanData(initialPayload) || initialPayload;
     };
 
+    const withWriteConfirmationTimeout = <T,>(promise: Promise<T>, label: string): Promise<T> => {
+      return new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          reject(new Error(`Firestore write confirmation timeout (${label})`));
+        }, 12000);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          }
+        );
+      });
+    };
+
     try {
-      await updateDoc(outletRef, cleanData(flatUpdates));
+      await withWriteConfirmationTimeout(updateDoc(outletRef, cleanData(flatUpdates)), 'updateDoc');
     } catch (updateErr: any) {
       const errCode = updateErr?.code || '';
       const errMsg = String(updateErr?.message || '');
       const isNotFound = errCode === 'not-found' || errMsg.includes('No document to update');
       if (isNotFound) {
-        await setDoc(outletRef, buildSafeMergePayload(false), { merge: true });
+        await withWriteConfirmationTimeout(setDoc(outletRef, buildSafeMergePayload(false), { merge: true }), 'setDoc');
       } else if (
         errCode === 'invalid-argument' ||
         errMsg.includes('maximum') ||
@@ -1205,7 +1227,7 @@ async function executeFirestoreWrite(
         errMsg.includes('Unsupported field value')
       ) {
         // Fallback to compacted merge payload if dot-path or size limit rejected updateDoc
-        await setDoc(outletRef, buildSafeMergePayload(true), { merge: true });
+        await withWriteConfirmationTimeout(setDoc(outletRef, buildSafeMergePayload(true), { merge: true }), 'setDocCompact');
       } else {
         throw updateErr;
       }
@@ -1296,7 +1318,8 @@ async function flushOutletPayloadById(outletId: string, serverSyncSuccess: boole
     );
   }
 
-  const resultOk = ok || (isQuotaExceeded() && serverSyncSuccess);
+  const resultOk = ok;
+  void serverSyncSuccess;
   waiters.forEach(resolve => resolve(resultOk));
   return resultOk;
 }
