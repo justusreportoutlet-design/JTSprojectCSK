@@ -393,11 +393,15 @@ export function startNotificationListener(onUpdate: (notifications: Notification
       });
 
       rawNotifs.sort((a, b) => b._ts - a._ts);
+      const isLegacyCamelDumpMsg = (msg: string) =>
+        /^Menyimpan data [a-z][a-zA-Z0-9]*(?:,\s*[a-z][a-zA-Z0-9]*)*$/.test(msg.trim());
       const seenOutletMsg = new Set<string>();
       const dedupedNotifs: Notification[] = [];
       for (const item of rawNotifs) {
+        const trimmedMsg = (item.message || '').trim();
+        if (!trimmedMsg || isLegacyCamelDumpMsg(trimmedMsg)) continue;
         const outletKey = normalizeOutletKey(item.outlet) || (item.outlet || '').trim().toUpperCase();
-        const msgKey = (item.message || '').trim().toLowerCase();
+        const msgKey = trimmedMsg.toLowerCase();
         const dedupKey = `${outletKey}::${msgKey}`;
         if (seenOutletMsg.has(dedupKey)) continue;
         seenOutletMsg.add(dedupKey);
@@ -735,6 +739,12 @@ export async function saveGlobalData(email: string, data: Partial<any>, oldData?
 let lastBackupTimeByOutlet: Record<string, number> = {};
 
 // Throttling and batching Firestore writes per outlet to protect Firestore daily quota limits
+export interface SaveOutletOptions {
+  explicitNotifMessage?: string;
+  skipNotification?: boolean;
+  changedFeatureKeys?: string[];
+}
+
 const lastFirestoreWriteByOutlet: Record<string, number> = {};
 const pendingFirestoreTimerByOutlet: Record<string, any> = {};
 const pendingFirestorePayloadByOutlet: Record<string, {
@@ -743,6 +753,7 @@ const pendingFirestorePayloadByOutlet: Record<string, {
   oldData?: Record<string, any>;
   hasOldDataSnapshot: boolean;
   extraGlobal?: Record<string, any>;
+  options?: SaveOutletOptions;
 }> = {};
 const pendingFirestoreWaitersByOutlet: Record<string, Array<(ok: boolean) => void>> = {};
 const FIRESTORE_MIN_WRITE_INTERVAL_MS = 2000;
@@ -783,6 +794,70 @@ const DASHBOARD_LIST_GLOBALS = new Set([
   'peminjamanRecords'
 ]);
 
+const FEATURE_NOTIFICATION_LABELS: Record<string, string> = {
+  sales: 'Sales & Revenue',
+  dailyRecording: 'Sales & Revenue',
+  dailySales: 'Sales & Revenue',
+  dailyTargets: 'Target Harian',
+  expenses: 'Petty Cash / Expenses',
+  dailyNonCommodityLedger: 'Petty Cash / Expenses',
+  dailyMaintenanceLedger: 'Maintenance',
+  dailyAssetLedger: 'Asset',
+  dailyCasualLedger: 'Casual',
+  dailyAtkLedger: 'ATK',
+  dailyOtherLedger: 'Other Expenses',
+  weeklyOvertime: 'Weekly Overtime',
+  weeklyOvertimeBudgetMonthly: 'Budget Weekly Overtime',
+  budgetAvgOvertimeHours: 'Budget Weekly Overtime',
+  dailyOvertime: 'Daily Overtime',
+  dailyAttendance: 'Attendance',
+  manpowerData: 'Man Power',
+  staffList: 'Data Staff',
+  leaveRecords: 'Data Cuti',
+  dailyGSI: 'GSI',
+  dailyGuestSatisfaction: 'GSI',
+  dailyCustomerSat: 'Customer Satisfaction',
+  dailyQA: 'QA Audit',
+  qa: 'QA Audit',
+  dailyGoogleReview: 'Google Review',
+  googleReview: 'Google Review',
+  guestComplaints: 'Guest Complaint',
+  dailyCPA: 'CPA',
+  dailyExternalAudit: 'External Audit',
+  logisticItems: 'Rekapan Logistik',
+  dailyLogisticRecords: 'Rekapan Logistik',
+  peminjamanRecords: 'Rekapan Logistik',
+  logisticBeginningStocks: 'Rekapan Logistik',
+  logisticPeriodPrices: 'Rekapan Logistik',
+  monthlyCogsData: 'COGS',
+  dailyVoidBills: 'Void Bill',
+  voidBills: 'Void Bill',
+  dailyComplimentaryLedger: 'Complimentary',
+  energyCost: 'Energy Cost',
+  dailyCityLedger: 'City Ledger',
+  dailyChemicalLedger: 'Chemical',
+  dailyMainStoreLedger: 'Main Store & Kitchen',
+  dailyMainKitchenLedger: 'Main Store & Kitchen',
+  dailyCommodityLedger: 'Supplier / Receiving',
+  dailyCashLedger: 'Supplier / Receiving',
+  dailySukandaLedger: 'Supplier / Receiving',
+  dailyTgifLedger: 'Supplier / Receiving',
+  dailySaungKubilLedger: 'Supplier / Receiving',
+  dailyEverestLedger: 'Supplier / Receiving',
+  dailyIkigaiLedger: 'Supplier / Receiving',
+  dailyPanfilaLedger: 'Supplier / Receiving',
+  dailyKebunkuLedger: 'Supplier / Receiving',
+  customSuppliers: 'Supplier / Receiving',
+  dailyThirdPartyLedger: '3rd Party & Gas',
+  dailyGasLedger: '3rd Party & Gas',
+  dailyStrategy: 'Strategi Menu',
+  promoSettings: 'Promo Settings',
+  bankingPromos: 'Promo Settings',
+  dailyBreakTime: 'Break Time',
+  dailyGuestSuppliesLedger: 'Guest Supplies',
+  affiliateHistory: 'Affiliate History'
+};
+
 function isNonEmptyFeatureValue(val: any): boolean {
   if (val === undefined || val === null) return false;
   if (Array.isArray(val)) return val.length > 0;
@@ -790,6 +865,35 @@ function isNonEmptyFeatureValue(val: any): boolean {
   if (typeof val === 'number') return val !== 0;
   if (typeof val === 'string') return val.trim().length > 0;
   return Boolean(val);
+}
+
+function isEffectivelyEmptyOrDefaultFeature(fKey: string, fVal: any): boolean {
+  if (!isNonEmptyFeatureValue(fVal)) return true;
+  if (typeof fVal !== 'object' || Array.isArray(fVal)) return false;
+
+  if (fKey === 'sales') {
+    const rev = Number(fVal.revenue) || 0;
+    const cov = Number(fVal.covers) || 0;
+    const todayRev = Number(fVal.todayRevenue) || 0;
+    const todayCov = Number(fVal.todayCovers) || 0;
+    const hasDailyRec = fVal.dailyRecording && typeof fVal.dailyRecording === 'object' && Object.keys(fVal.dailyRecording).length > 0;
+    return rev === 0 && cov === 0 && todayRev === 0 && todayCov === 0 && !hasDailyRec;
+  }
+  if (fKey === 'googleReview') {
+    const rating = Number(fVal.rating) || 0;
+    const totalReviews = Number(fVal.totalReviews) || 0;
+    const targetReviews = Number(fVal.targetReviews) || 0;
+    return rating === 0 && totalReviews === 0 && targetReviews === 0;
+  }
+  if (fKey === 'qa') {
+    return Object.values(fVal).every((v: any) => (
+      v === null || v === undefined || v === 0 || v === '' || (Array.isArray(v) && v.length === 0)
+    ));
+  }
+  if (fKey === 'voidBills') {
+    return (Number(fVal.count) || 0) === 0 && (Number(fVal.totalAmount) || 0) === 0;
+  }
+  return false;
 }
 
 function sanitizeGlobalField(gKey: string, rawVal: any): any | undefined {
@@ -811,7 +915,8 @@ async function executeFirestoreWrite(
   dataToSave: Record<string, any>,
   extraGlobalToSave?: Record<string, any>,
   oldDataToCompare?: Record<string, any>,
-  hasOldDataSnapshot: boolean = false
+  hasOldDataSnapshot: boolean = false,
+  options?: SaveOutletOptions
 ): Promise<boolean> {
   if (!checkQuota()) return false;
 
@@ -838,6 +943,11 @@ async function executeFirestoreWrite(
     };
 
     let hasData = false;
+    const actualChangedKeys = new Set<string>();
+    const explicitKeyFilter = options?.changedFeatureKeys && options.changedFeatureKeys.length > 0
+      ? new Set(options.changedFeatureKeys)
+      : null;
+
     Object.entries(dataToSave).forEach(([monthIdx, monthData]) => {
       const mNum = parseInt(monthIdx, 10);
       if (isNaN(mNum) || mNum < 0 || mNum > 11 || !monthData || typeof monthData !== 'object') return;
@@ -885,6 +995,7 @@ async function executeFirestoreWrite(
               });
               if (subChanged) {
                 hasData = true;
+                actualChangedKeys.add(fKey);
                 return;
               }
             }
@@ -892,6 +1003,7 @@ async function executeFirestoreWrite(
 
           flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
           hasData = true;
+          actualChangedKeys.add(fKey);
         });
       } else {
         Object.entries(compactMonth).forEach(([fKey, fVal]) => {
@@ -900,6 +1012,9 @@ async function executeFirestoreWrite(
           if (hasOldDataSnapshot && !isNonEmptyFeatureValue(fVal)) return;
           flatUpdates[`monthlyData.${monthIdx}.${fKey}`] = fVal;
           hasData = true;
+          if (!isEffectivelyEmptyOrDefaultFeature(fKey, fVal)) {
+            actualChangedKeys.add(fKey);
+          }
         });
       }
     });
@@ -907,9 +1022,13 @@ async function executeFirestoreWrite(
     if (Object.keys(promotedRootGlobals).length > 0) {
       ALLOWED_DASHBOARD_GLOBALS.forEach(gKey => {
         const sanitized = sanitizeGlobalField(gKey, promotedRootGlobals[gKey]);
-        if (sanitized !== undefined) {
-          flatUpdates[gKey] = sanitized;
-          hasData = true;
+        if (sanitized === undefined) return;
+        const isExplicitlyEdited = explicitKeyFilter ? explicitKeyFilter.has(gKey) : false;
+        if (!isNonEmptyFeatureValue(sanitized) && !isExplicitlyEdited) return;
+        flatUpdates[gKey] = sanitized;
+        hasData = true;
+        if (isExplicitlyEdited || (!explicitKeyFilter && !isEffectivelyEmptyOrDefaultFeature(gKey, sanitized))) {
+          actualChangedKeys.add(gKey);
         }
       });
     }
@@ -978,28 +1097,41 @@ async function executeFirestoreWrite(
 
     lastFirestoreWriteByOutlet[outletId] = Date.now();
     try {
-      const changedSections = Array.from(
-        new Set(
-          Object.keys(flatUpdates)
-            .filter((k) => k !== 'updatedAt' && k !== 'lastUpdatedBy' && k !== 'isDeleted')
-            .map((k) => (k.startsWith('monthlyData.') ? k.split('.')[2] || k : k))
-        )
-      ).slice(0, 5);
-      const safeOutlet = (outletId || 'OUTLET').trim().slice(0, 128) || 'OUTLET';
-      const notifMessage = (
-        changedSections.length > 0
-          ? `Menyimpan data ${changedSections.join(', ')}`
-          : `Menyimpan data outlet ${safeOutlet}`
-      ).slice(0, 2048);
+      if (!options?.skipNotification) {
+        const explicitMsg = (options?.explicitNotifMessage || '').trim();
+        let notifMessage = '';
+        if (explicitMsg) {
+          notifMessage = explicitMsg;
+        } else {
+          const candidateKeys = Array.from(actualChangedKeys).filter(k =>
+            explicitKeyFilter ? explicitKeyFilter.has(k) : true
+          );
+          const meaningfulKeys = candidateKeys.filter(k => k !== 'dailyTargets');
+          const labels = Array.from(
+            new Set(
+              meaningfulKeys
+                .map(k => FEATURE_NOTIFICATION_LABELS[k])
+                .filter(Boolean)
+            )
+          ).slice(0, 3);
+          if (labels.length > 0) {
+            notifMessage = `Menyimpan data ${labels.join(', ')}`;
+          }
+        }
 
-      if (!shouldSkipDuplicateNotification(safeOutlet, notifMessage)) {
-        await addDoc(collection(db, NOTIFICATIONS_COLLECTION), {
-          user: safeEmail,
-          outlet: safeOutlet,
-          message: notifMessage,
-          timestamp: serverTimestamp()
-        });
-        await pruneOldNotifications(50);
+        if (notifMessage) {
+          const safeOutlet = (outletId || 'OUTLET').trim().slice(0, 128) || 'OUTLET';
+          const boundedMsg = notifMessage.slice(0, 2048);
+          if (!shouldSkipDuplicateNotification(safeOutlet, boundedMsg)) {
+            await addDoc(collection(db, NOTIFICATIONS_COLLECTION), {
+              user: safeEmail,
+              outlet: safeOutlet,
+              message: boundedMsg,
+              timestamp: serverTimestamp()
+            });
+            await pruneOldNotifications(50);
+          }
+        }
       }
     } catch {
       // Do not fail data save if notification write/prune fails
@@ -1035,7 +1167,8 @@ async function flushOutletPayloadById(outletId: string, serverSyncSuccess: boole
       payloadToExecute.data,
       payloadToExecute.extraGlobal,
       payloadToExecute.oldData,
-      payloadToExecute.hasOldDataSnapshot
+      payloadToExecute.hasOldDataSnapshot,
+      payloadToExecute.options
     );
   }
 
@@ -1059,7 +1192,8 @@ export async function saveOutletData(
   data: Record<string, any>, 
   oldData?: Record<string, any>,
   extraGlobal?: Record<string, any>,
-  isPriority: boolean = false
+  isPriority: boolean = false,
+  options?: SaveOutletOptions
 ): Promise<boolean> {
   // 1. Save to Cloud Server API (fast cache for same-instance reads)
   let serverSyncSuccess = false;
@@ -1085,7 +1219,23 @@ export async function saveOutletData(
       data: {},
       oldData: oldData ? { ...oldData } : undefined,
       hasOldDataSnapshot: oldData !== undefined,
-      extraGlobal: {}
+      extraGlobal: {},
+      options: options ? {
+        ...options,
+        changedFeatureKeys: options.changedFeatureKeys ? [...options.changedFeatureKeys] : undefined
+      } : undefined
+    };
+  } else if (options || pendingFirestorePayloadByOutlet[outletId].options) {
+    const prevOpts = pendingFirestorePayloadByOutlet[outletId].options;
+    const prevSkip = prevOpts ? Boolean(prevOpts.skipNotification) : false;
+    const nextSkip = options ? Boolean(options.skipNotification) : false;
+    pendingFirestorePayloadByOutlet[outletId].options = {
+      skipNotification: prevSkip && nextSkip,
+      explicitNotifMessage: options?.explicitNotifMessage || prevOpts?.explicitNotifMessage,
+      changedFeatureKeys: Array.from(new Set([
+        ...(prevOpts?.changedFeatureKeys || []),
+        ...(options?.changedFeatureKeys || [])
+      ]))
     };
   }
   const entry = pendingFirestorePayloadByOutlet[outletId];

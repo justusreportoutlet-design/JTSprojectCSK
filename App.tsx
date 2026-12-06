@@ -240,6 +240,8 @@ const App: React.FC = () => {
   const lastSyncedOutlet = useRef<Record<string, string>>({});
   const isHydrated = useRef(false);
   const isPrioritySync = useRef(false);
+  const userEditedKeysRef = useRef<Set<string>>(new Set());
+  const pendingSubmitFeatureRef = useRef<string | null>(null);
   const maxDailyInputLimitRef = useRef<number>(2500);
   const flushPendingSyncRef = useRef<(() => Promise<boolean>) | null>(null);
   const isLoggingOutRef = useRef(false);
@@ -722,24 +724,49 @@ const App: React.FC = () => {
       Object.assign(mergedMp, monthData.manpowerData);
     }
 
-    setGlobalDataState(prev => ({
-      ...prev,
-      staffList: (staffList && staffList.length > 0) ? staffList : (prev.staffList || INITIAL_STATE.staffList),
-      leaveRecords: (leaveRecords && leaveRecords.length > 0) ? leaveRecords : (prev.leaveRecords || INITIAL_STATE.leaveRecords),
-      manpowerData: Object.keys(mergedMp).length > 0 ? { ...(prev.manpowerData || {}), ...mergedMp } : (prev.manpowerData || {}),
-      dailyOvertime: { ...(prev.dailyOvertime || {}), ...(monthData.dailyOvertime || {}) },
-      weeklyOvertime: { ...(prev.weeklyOvertime || {}), ...(monthData.weeklyOvertime || {}) },
-      dailyAttendance: { ...(prev.dailyAttendance || {}), ...(monthData.dailyAttendance || {}) },
-      dailyExternalAudit: { ...(prev.dailyExternalAudit || {}), ...(monthData.dailyExternalAudit || {}) },
-      dailyCPA: { ...(prev.dailyCPA || {}), ...(monthData.dailyCPA || {}) },
-      dailyGSI: { ...(prev.dailyGSI || {}), ...(monthData.dailyGSI || {}) },
-      guestComplaints: monthData.guestComplaints && Array.isArray(monthData.guestComplaints) && monthData.guestComplaints.length > 0
-        ? mergeArrayById(prev.guestComplaints || [], monthData.guestComplaints)
-        : (prev.guestComplaints || []),
-      affiliateHistory: monthData.affiliateHistory && Array.isArray(monthData.affiliateHistory) && monthData.affiliateHistory.length > 0
-        ? mergeArrayById(prev.affiliateHistory || [], monthData.affiliateHistory)
-        : (prev.affiliateHistory || [])
-    }));
+    setGlobalDataState(prev => {
+      const nextGlobal: any = {
+        ...prev,
+        staffList: (staffList && staffList.length > 0) ? staffList : (prev.staffList || INITIAL_STATE.staffList),
+        leaveRecords: (leaveRecords && leaveRecords.length > 0) ? leaveRecords : (prev.leaveRecords || INITIAL_STATE.leaveRecords),
+        manpowerData: Object.keys(mergedMp).length > 0 ? { ...(prev.manpowerData || {}), ...mergedMp } : (prev.manpowerData || {}),
+        dailyOvertime: { ...(prev.dailyOvertime || {}), ...(monthData.dailyOvertime || {}) },
+        weeklyOvertime: { ...(prev.weeklyOvertime || {}), ...(monthData.weeklyOvertime || {}) },
+        dailyAttendance: { ...(prev.dailyAttendance || {}), ...(monthData.dailyAttendance || {}) },
+        dailyExternalAudit: { ...(prev.dailyExternalAudit || {}), ...(monthData.dailyExternalAudit || {}) },
+        dailyCPA: { ...(prev.dailyCPA || {}), ...(monthData.dailyCPA || {}) },
+        dailyGSI: { ...(prev.dailyGSI || {}), ...(monthData.dailyGSI || {}) },
+        guestComplaints: monthData.guestComplaints && Array.isArray(monthData.guestComplaints) && monthData.guestComplaints.length > 0
+          ? mergeArrayById(prev.guestComplaints || [], monthData.guestComplaints)
+          : (prev.guestComplaints || []),
+        affiliateHistory: monthData.affiliateHistory && Array.isArray(monthData.affiliateHistory) && monthData.affiliateHistory.length > 0
+          ? mergeArrayById(prev.affiliateHistory || [], monthData.affiliateHistory)
+          : (prev.affiliateHistory || [])
+      };
+
+      const mergeFields = [
+        'staffList', 'leaveRecords', 'manpowerData', 'dailyOvertime',
+        'weeklyOvertime', 'dailyAttendance', 'dailyExternalAudit',
+        'dailyCPA', 'dailyGSI', 'guestComplaints', 'affiliateHistory'
+      ];
+      let anyChanged = false;
+      const monthIsCleanlySynced =
+        lastSyncedOutlet.current[monthKey] !== undefined &&
+        lastSyncedOutlet.current[monthKey] === JSON.stringify(outletMonthlyData[monthKey]);
+
+      mergeFields.forEach(field => {
+        const nextJson = JSON.stringify(nextGlobal[field]);
+        if (nextJson !== JSON.stringify((prev as any)[field])) {
+          anyChanged = true;
+        }
+        // Keep baseline hash aligned when merging from already-synced monthly data without user input
+        if (monthIsCleanlySynced && !userEditedKeysRef.current.has(field)) {
+          lastSyncedGlobal.current[field] = nextJson;
+        }
+      });
+
+      return anyChanged ? nextGlobal : prev;
+    });
   }, [filters.month, outletMonthlyData]);
 
   const [outletConfigVersion, setOutletConfigVersion] = useState<number>(0);
@@ -1318,6 +1345,8 @@ const App: React.FC = () => {
           customSuppliers: customSuppliers || getStoredCustomSuppliers()
         };
 
+        userEditedKeysRef.current.clear();
+        pendingSubmitFeatureRef.current = null;
         lastSyncedGlobal.current = nextGlobalHashes;
         lastSyncedOutlet.current = nextOutletHashes;
         setGlobalDataState(hydratedGlobal);
@@ -1391,9 +1420,12 @@ const App: React.FC = () => {
       }
     });
 
-    // Consolidate current month's extra features (logistics, void bills, complimentary, etc.)
+    // Consolidate ONLY genuinely changed or explicitly edited extra features
     const curMonthData = outletMonthlyData[filters.month] || {};
+    const oldCurMonthData = oldOutletData[filters.month] || {};
     const extraOutletGlobals: Record<string, any> = {};
+    const editedKeys = Array.from<string>(userEditedKeysRef.current);
+    const submitFeature = pendingSubmitFeatureRef.current;
     const featureKeys = [
       'staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'dailyAttendance',
       'dailyExternalAudit', 'dailyCPA', 'dailyGSI', 'guestComplaints', 'affiliateHistory',
@@ -1409,10 +1441,13 @@ const App: React.FC = () => {
       'dailyGoogleReview', 'dailyQA', 'energyCost'
     ];
     featureKeys.forEach(k => {
-      if (curMonthData[k] !== undefined) {
-        extraOutletGlobals[k] = curMonthData[k];
-      } else if ((globalData as any)[k] !== undefined) {
-        extraOutletGlobals[k] = (globalData as any)[k];
+      const val = curMonthData[k] !== undefined ? curMonthData[k] : (globalData as any)[k];
+      if (val === undefined) return;
+      const isGlobalDiff = globalFields.includes(k) && JSON.stringify((globalData as any)[k]) !== JSON.stringify(oldGlobalData[k]);
+      const isMonthDiff = JSON.stringify(curMonthData[k]) !== JSON.stringify(oldCurMonthData[k]);
+      const isUserEdited = userEditedKeysRef.current.has(k);
+      if (isGlobalDiff || isMonthDiff || isUserEdited) {
+        extraOutletGlobals[k] = val;
       }
     });
     
@@ -1422,7 +1457,19 @@ const App: React.FC = () => {
       await flushPendingOutletSaves(user.selectedOutlet!);
       const [gRes, oRes] = await Promise.all([
         saveGlobalData(user.email, globalToSync, oldGlobalData),
-        saveOutletData(user.email, user.selectedOutlet!, outletMonthlyData, oldOutletData, extraOutletGlobals, true)
+        saveOutletData(
+          user.email,
+          user.selectedOutlet!,
+          outletMonthlyData,
+          oldOutletData,
+          Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
+          true,
+          {
+            explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
+            changedFeatureKeys: editedKeys,
+            skipNotification: !submitFeature && editedKeys.length === 0
+          }
+        )
       ]);
       gSuccess = gRes;
       oSuccess = oRes;
@@ -1431,6 +1478,8 @@ const App: React.FC = () => {
     }
 
     if (gSuccess || oSuccess) {
+      userEditedKeysRef.current.clear();
+      pendingSubmitFeatureRef.current = null;
       // Refresh all hashes on manual force sync
       globalFields.forEach(field => {
         lastSyncedGlobal.current[field] = JSON.stringify((globalData as any)[field]);
@@ -1464,6 +1513,7 @@ const App: React.FC = () => {
     const handleSubmitSyncFeature = async (e: any) => {
       const featureName = e?.detail?.featureName || 'Fitur';
       isPrioritySync.current = true;
+      pendingSubmitFeatureRef.current = featureName;
       let ok = false;
       if (flushPendingSyncRef.current) {
         ok = await flushPendingSyncRef.current();
@@ -1596,6 +1646,8 @@ const App: React.FC = () => {
 
       const isPriority = Boolean(forcePriority || isPrioritySync.current);
       isPrioritySync.current = false;
+      const editedKeys = Array.from<string>(userEditedKeysRef.current);
+      const submitFeature = pendingSubmitFeatureRef.current;
 
       let oSuccess = false;
       try {
@@ -1605,7 +1657,12 @@ const App: React.FC = () => {
           changedMonths,
           oldOutletData,
           Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
-          isPriority
+          isPriority,
+          {
+            explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
+            changedFeatureKeys: editedKeys,
+            skipNotification: !submitFeature && editedKeys.length === 0
+          }
         );
       } catch (syncErr) {
         console.error(`[AutoSync] Save failed for ${targetOutletId}:`, syncErr);
@@ -1613,6 +1670,10 @@ const App: React.FC = () => {
       }
 
       if (oSuccess) {
+        editedKeys.forEach(k => userEditedKeysRef.current.delete(k));
+        if (submitFeature && pendingSubmitFeatureRef.current === submitFeature) {
+          pendingSubmitFeatureRef.current = null;
+        }
         if (globalChanged) {
           Object.keys(changedGlobalFields).forEach(field => {
             lastSyncedGlobal.current[field] = JSON.stringify(changedGlobalFields[field]);
@@ -1829,8 +1890,16 @@ const App: React.FC = () => {
     showToast("Data berhasil dipulihkan! Database telah diperbarui dengan versi cadangan.", "success");
   }, [showToast]);
 
-  const updateCurrentData = useCallback((path: keyof AppState | Partial<AppState>, newValue?: any, priority: boolean = false) => {
+  const updateCurrentData = useCallback((path: keyof AppState | Partial<AppState>, newValue?: any, priority: boolean = false, silent: boolean = false) => {
     const updates: Record<string, any> = typeof path === 'string' ? { [path]: newValue } : path;
+
+    if (!silent) {
+      Object.keys(updates).forEach(k => {
+        if (updates[k] !== undefined) {
+          userEditedKeysRef.current.add(k);
+        }
+      });
+    }
     
     const globalPaths = ['staffList', 'leaveRecords', 'dailyOvertime', 'weeklyOvertime', 'manpowerData', 'dailyAttendance', 'dailyExternalAudit', 'dailyCPA', 'guestComplaints', 'affiliateHistory', 'dailyGSI'];
     const globalUpdates: any = {};
@@ -1937,6 +2006,13 @@ const App: React.FC = () => {
     const newState = typeof updater === 'function' 
       ? updater(currentState) 
       : (typeof updater === 'string' ? { ...currentState, [updater]: arg2 } : { ...currentState, ...updater });
+
+    Object.keys(newState || {}).forEach(k => {
+      if (newState[k] !== (currentState as any)?.[k] && newState[k] !== undefined) {
+        userEditedKeysRef.current.add(k);
+      }
+    });
+
     const { staffList, leaveRecords, dailyOvertime, weeklyOvertime, manpowerData, dailyAttendance, dailyExternalAudit, dailyCPA, dailyGSI, guestComplaints, affiliateHistory, ...rest } = newState;
     
     const globalUpdates: any = {};
@@ -2074,6 +2150,8 @@ const App: React.FC = () => {
       }
 
       // 3. Reset state so LoginModule renders cleanly
+      userEditedKeysRef.current.clear();
+      pendingSubmitFeatureRef.current = null;
       setIsPublicView(false);
       setUser({ email: '', isLoggedIn: false, selectedOutlet: undefined });
       setIsAdmin(false);
@@ -2343,12 +2421,12 @@ const App: React.FC = () => {
             data={currentData.sales} 
             dailyTargets={currentData.dailyTargets} 
             filters={{...filters, outlet: user.selectedOutlet}}
-            onUpdate={(v, p) => {
+            onUpdate={(v, p, silent) => {
               const dailyRec = v.dailyRecording || (v.sales && v.sales.dailyRecording);
               updateCurrentData({
                 sales: v,
                 dailyRecording: dailyRec
-              }, undefined, p !== undefined ? p : false);
+              }, undefined, p !== undefined ? p : false, Boolean(silent));
               try {
                 window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { sales: v } }));
                 window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { sales: v } }));

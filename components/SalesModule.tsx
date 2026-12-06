@@ -10,7 +10,7 @@ interface Props {
   data: SalesData;
   dailyTargets: Record<string, number>;
   filters: { month: string; startDate: string; endDate: string; outlet?: string };
-  onUpdate: (v: SalesData, priority?: boolean) => void;
+  onUpdate: (v: SalesData, priority?: boolean, silent?: boolean) => void;
   showToast?: (message: string, type?: "success" | "error") => void;
   dailyCustomerSat: Record<string, LedgerItem[]>;
 }
@@ -660,7 +660,7 @@ const SalesModule: React.FC<Props> = ({
             ...(data.sales || {}),
             dailyRecording: updatedDailyRecording,
           },
-        });
+        }, false, true);
       }
     }
   }, [calculatedCustomerSatLunch, calculatedCustomerSatClosing, calculatedCustomerSat, filters.startDate, data]);
@@ -669,7 +669,7 @@ const SalesModule: React.FC<Props> = ({
     const autoTarget = dailyTargets[filters.startDate] || 0;
     const currentTarget = data.dailyTarget || 0;
     if (autoTarget !== currentTarget) {
-      onUpdateRef.current({ ...data, dailyTarget: autoTarget });
+      onUpdateRef.current({ ...data, dailyTarget: autoTarget }, false, true);
     }
   }, [filters.startDate, dailyTargets, data.dailyTarget]);
 

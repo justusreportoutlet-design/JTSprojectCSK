@@ -165,7 +165,11 @@ export const LogisticsModule: React.FC<LogisticsModuleProps> = ({
         { [mKey]: payload },
         undefined,
         payload,
-        true // isPriority: true executes immediately
+        true, // isPriority: true executes immediately
+        {
+          explicitNotifMessage: 'Menyimpan data Rekapan Logistik',
+          changedFeatureKeys: Object.keys(payload)
+        }
       );
 
       // 3. Broadcast immediate priority sync event across app
