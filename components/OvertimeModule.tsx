@@ -8,6 +8,7 @@ import { motion, AnimatePresence } from "motion/react";
 import jsPDF from "jspdf";
 import autoTable from "jspdf-autotable";
 import { safeWindow, safeNavigator } from "../lib/safeStorage";
+import FeatureSubmitSyncButton from "./FeatureSubmitSyncButton";
 
 export const getExtraHoursFromNotes = (notesStr?: string): number => {
   if (!notesStr) return 0;
@@ -170,6 +171,9 @@ const StaffInputRow: React.FC<{
     ];
 
     onUpdate({ dailyOvertime: updatedDailyOT });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Daily Overtime' } }));
+    }, 60);
     setIsSaved(true);
     setTimeout(() => setIsSaved(false), 2000);
   };
@@ -520,6 +524,9 @@ const OvertimeModule: React.FC<Props> = ({
 
     updatedDailyOT[localDate] = dayEntries;
     onUpdate({ dailyOvertime: updatedDailyOT });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Daily Overtime' } }));
+    }, 60);
     setShowSuccess(true);
     setTimeout(() => setShowSuccess(false), 2000);
   };
@@ -2049,6 +2056,10 @@ const OvertimeModule: React.FC<Props> = ({
             </motion.div>
           )}
         </AnimatePresence>
+
+        <div className="pt-4">
+          <FeatureSubmitSyncButton featureName="Daily Overtime" />
+        </div>
       </div>
 
       {/* Success Modal */}

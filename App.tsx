@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
-import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson, subscribeSyncManifest, claimOutletLock, refreshOutletLock, releaseOutletLock, releaseLocksOnUnload } from './services/cloudService';
+import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers, normalizeOutletKey } from './constants';
+import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson, subscribeSyncManifest, subscribeOutletDocument, claimOutletLock, refreshOutletLock, releaseOutletLock, releaseLocksOnUnload } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -210,6 +210,16 @@ const App: React.FC = () => {
   const [isOutletControlOpen, setIsOutletControlOpen] = useState(false);
   const [outletControlTab, setOutletControlTab] = useState<'OUTLETS' | 'PROMO' | 'STRATEGI' | 'SUPPLIER'>('OUTLETS');
   const [lastSyncInfo, setLastSyncInfo] = useState<{ at: string | null; by?: string | null; outlet?: string | null }>({ at: null });
+  const [hasPendingSubmit, setHasPendingSubmit] = useState(false);
+
+  const isViewOnlyOrReportModule =
+    isPublicView ||
+    (!showLogisticsInputModal && (
+      activeModule === ModuleType.DASHBOARD ||
+      activeModule === ModuleType.REKAPAN ||
+      activeModule === ModuleType.REGIONAL_REPORT ||
+      activeModule === ModuleType.TUTORIAL
+    ));
 
   useEffect(() => {
     const handleOpenOutletControl = (e: any) => {
@@ -249,10 +259,32 @@ const App: React.FC = () => {
   const lastActivityRef = useRef<number>(Date.now());
   const seenNotifIdsRef = useRef<Set<string> | null>(null);
   const unloadReleasedAtRef = useRef<number>(0);
+  const submitInFlightPromiseRef = useRef<Promise<boolean> | null>(null);
   const selectedOutletRef = useRef<Outlet | undefined>(undefined);
+  const userEmailRef = useRef<string>('');
+  const isViewOnlyOrReportModeRef = useRef<boolean>(isViewOnlyOrReportModule);
   useEffect(() => {
     selectedOutletRef.current = user.selectedOutlet;
-  }, [user.selectedOutlet]);
+    userEmailRef.current = (user.email || '').trim().toLowerCase();
+  }, [user.selectedOutlet, user.email]);
+  useEffect(() => {
+    isViewOnlyOrReportModeRef.current = isViewOnlyOrReportModule;
+  }, [isViewOnlyOrReportModule]);
+
+  const hasUnsavedOutletDraft = useCallback((outletId?: string, email?: string): boolean => {
+    if (userEditedKeysRef.current.size > 0 || flushPendingSyncRef.current !== null || isPrioritySync.current) {
+      return true;
+    }
+    if (!outletId) return false;
+    try {
+      if (safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletId}`)) return true;
+      const eKey = (email || '').trim().toLowerCase();
+      if (eKey && safeStorage.getItem(`HAS_PENDING_SYNC_${eKey}_${outletId}`) === 'true') return true;
+    } catch {
+      // Ignore storage check errors
+    }
+    return false;
+  }, []);
 
   // Synchronize dynamic settings (like Batas Maksimal Input Harian) across users
   useEffect(() => {
@@ -452,13 +484,14 @@ const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (!user.isLoggedIn && !isPublicView) return;
+    // Only attach live notifications onSnapshot in View-Only / Dashboard / Report pages (never on Form Input)
+    if ((!user.isLoggedIn && !isPublicView) || !isViewOnlyOrReportModule) return;
     const unsubscribe = startNotificationListener((notifs) => {
       setNotifications(notifs);
       seenNotifIdsRef.current = new Set(notifs.map(n => n.id).filter(Boolean));
     });
     return unsubscribe;
-  }, [user.isLoggedIn, user.selectedOutlet, isPublicView]);
+  }, [user.isLoggedIn, user.selectedOutlet, isPublicView, isViewOnlyOrReportModule]);
   
   useEffect(() => {
     if (!globalData.staffList) return;
@@ -787,6 +820,101 @@ const App: React.FC = () => {
     };
   }, []);
 
+  const applySubmittedOutletSnapshot = useCallback((outletId: string, incomingRaw: any, meta?: { lastUpdatedBy?: string | null; updatedAtIso?: string | null }) => {
+    if (!outletId || !incomingRaw) return;
+    const nowIso = meta?.updatedAtIso || incomingRaw._lastUpdated || new Date().toISOString();
+
+    // Always update view-only reports state (allOutletsData) immediately
+    setAllOutletsData(prev => ({
+      ...prev,
+      [outletId]: {
+        ...(prev[outletId] || {}),
+        ...incomingRaw,
+        isDeleted: Boolean(incomingRaw.isDeleted),
+        _lastUpdated: nowIso
+      }
+    }));
+
+    setLastSyncInfo({
+      at: nowIso,
+      by: meta?.lastUpdatedBy ?? incomingRaw.lastUpdatedBy ?? null,
+      outlet: outletId
+    });
+
+    // Strict Isolation: NEVER overwrite form state when on a Form Input page, when another outlet updated, or when local draft exists
+    const activeOutlet = selectedOutletRef.current;
+    if (!activeOutlet || !isViewOnlyOrReportModeRef.current) return;
+    const sameOutlet =
+      activeOutlet.trim().toUpperCase() === outletId.trim().toUpperCase() ||
+      (normalizeOutletKey(activeOutlet) && normalizeOutletKey(activeOutlet) === normalizeOutletKey(outletId));
+    if (!sameOutlet) return;
+    if (hasUnsavedOutletDraft(activeOutlet, userEmailRef.current)) return;
+
+    const cleanIncoming = cleanOutletDataOfDefaultLogistics(incomingRaw);
+    const {
+      staffList: sStaff,
+      leaveRecords: sLeave,
+      dailyOvertime: sDailyOT,
+      weeklyOvertime: sWeeklyOT,
+      dailyAttendance: sDailyAtt,
+      dailyExternalAudit: sExtAudit,
+      dailyCPA: sCPA,
+      dailyGSI: sGSI,
+      guestComplaints: sComplaints,
+      affiliateHistory: sAff,
+      manpowerData: sManpower,
+      customSuppliers: sSups,
+      monthlyData: _sMonthly,
+      _updatedAtMs: _sTsMs,
+      _lastUpdated: _sTsIso,
+      _googleReview: _sGoogleRev,
+      lastUpdatedBy: _sLastBy,
+      isDeleted: _sIsDel,
+      ...sMonths
+    } = cleanIncoming;
+
+    const incomingGlobals: Record<string, any> = {
+      staffList: sStaff,
+      leaveRecords: sLeave,
+      dailyOvertime: sDailyOT,
+      weeklyOvertime: sWeeklyOT,
+      dailyAttendance: sDailyAtt,
+      dailyExternalAudit: sExtAudit,
+      dailyCPA: sCPA,
+      dailyGSI: sGSI,
+      guestComplaints: sComplaints,
+      affiliateHistory: sAff,
+      manpowerData: sManpower,
+      customSuppliers: sSups
+    };
+
+    Object.entries(incomingGlobals).forEach(([gKey, gVal]) => {
+      if (gVal !== undefined) {
+        lastSyncedGlobal.current[gKey] = JSON.stringify(gVal);
+      }
+    });
+
+    setGlobalDataState(prev => {
+      const next = { ...prev } as any;
+      Object.entries(incomingGlobals).forEach(([gKey, gVal]) => {
+        if (gVal === undefined) return;
+        next[gKey] = gVal;
+      });
+      return next;
+    });
+
+    setOutletMonthlyDataState(prev => {
+      const next = { ...prev };
+      Object.entries(sMonths).forEach(([mKey, mVal]) => {
+        const mNum = parseInt(mKey, 10);
+        if (isNaN(mNum) || mNum < 0 || mNum > 11 || !mVal || typeof mVal !== 'object') return;
+        next[mKey] = mVal;
+        lastSyncedOutlet.current[mKey] = JSON.stringify(mVal);
+      });
+      return next;
+    });
+  }, [hasUnsavedOutletDraft]);
+
   const applyDeltaSyncResult = useCallback((res: Awaited<ReturnType<typeof syncLatestChangesIfNeeded>>, forceApplyActiveOutlet: boolean = false) => {
     if (!res) return;
     if (res.lastSyncAt) {
@@ -814,81 +942,22 @@ const App: React.FC = () => {
       setAllOutletsData(prev => ({ ...prev, ...res.changedOutlets }));
 
       const activeOutlet = selectedOutletRef.current;
-      if (activeOutlet) {
-        const matchedKey = changedKeys.find(k => k.trim().toUpperCase() === activeOutlet.trim().toUpperCase());
+      // Never touch form state unless explicitly forced or in clean View-Only mode with matching outlet and no draft
+      if (activeOutlet && (forceApplyActiveOutlet || (isViewOnlyOrReportModeRef.current && !hasUnsavedOutletDraft(activeOutlet, userEmailRef.current)))) {
+        const matchedKey = changedKeys.find(k =>
+          k.trim().toUpperCase() === activeOutlet.trim().toUpperCase() ||
+          (normalizeOutletKey(activeOutlet) && normalizeOutletKey(k) === normalizeOutletKey(activeOutlet))
+        );
         const incomingRaw = matchedKey ? res.changedOutlets[matchedKey] : null;
-        if (incomingRaw && (forceApplyActiveOutlet || (userEditedKeysRef.current.size === 0 && !flushPendingSyncRef.current))) {
-          const cleanIncoming = cleanOutletDataOfDefaultLogistics(incomingRaw);
-          const {
-            staffList: sStaff,
-            leaveRecords: sLeave,
-            dailyOvertime: sDailyOT,
-            weeklyOvertime: sWeeklyOT,
-            dailyAttendance: sDailyAtt,
-            dailyExternalAudit: sExtAudit,
-            dailyCPA: sCPA,
-            dailyGSI: sGSI,
-            guestComplaints: sComplaints,
-            affiliateHistory: sAff,
-            manpowerData: sManpower,
-            customSuppliers: sSups,
-            monthlyData: _sMonthly,
-            _updatedAtMs: _sTsMs,
-            _lastUpdated: _sTsIso,
-            isDeleted: _sIsDel,
-            ...sMonths
-          } = cleanIncoming;
-
-          const incomingGlobals: Record<string, any> = {
-            staffList: sStaff,
-            leaveRecords: sLeave,
-            dailyOvertime: sDailyOT,
-            weeklyOvertime: sWeeklyOT,
-            dailyAttendance: sDailyAtt,
-            dailyExternalAudit: sExtAudit,
-            dailyCPA: sCPA,
-            dailyGSI: sGSI,
-            guestComplaints: sComplaints,
-            affiliateHistory: sAff,
-            manpowerData: sManpower,
-            customSuppliers: sSups
-          };
-
-          setGlobalDataState(prev => {
-            const next = { ...prev } as any;
-            Object.entries(incomingGlobals).forEach(([gKey, gVal]) => {
-              if (gVal === undefined) return;
-              if (!forceApplyActiveOutlet && userEditedKeysRef.current.has(gKey)) return;
-              next[gKey] = gVal;
-              lastSyncedGlobal.current[gKey] = JSON.stringify(gVal);
-            });
-            return next;
-          });
-
-          setOutletMonthlyDataState(prev => {
-            const next = { ...prev };
-            Object.entries(sMonths).forEach(([mKey, mVal]) => {
-              const mNum = parseInt(mKey, 10);
-              if (isNaN(mNum) || mNum < 0 || mNum > 11 || !mVal || typeof mVal !== 'object') return;
-              if (!forceApplyActiveOutlet && userEditedKeysRef.current.size > 0) {
-                const mergedMonth: Record<string, any> = { ...(prev[mKey] || {}) };
-                Object.entries(mVal).forEach(([fKey, fVal]) => {
-                  if (!userEditedKeysRef.current.has(fKey)) {
-                    mergedMonth[fKey] = fVal;
-                  }
-                });
-                next[mKey] = mergedMonth;
-              } else {
-                next[mKey] = mVal;
-                lastSyncedOutlet.current[mKey] = JSON.stringify(mVal);
-              }
-            });
-            return next;
+        if (incomingRaw) {
+          applySubmittedOutletSnapshot(matchedKey!, incomingRaw, {
+            lastUpdatedBy: res.lastUpdatedBy,
+            updatedAtIso: res.lastSyncAt
           });
         }
       }
     }
-  }, []);
+  }, [applySubmittedOutletSnapshot, hasUnsavedOutletDraft]);
 
   useEffect(() => {
     fetchSharedSystemConfigsFromServer(true)
@@ -904,10 +973,32 @@ const App: React.FC = () => {
         }
       })
       .catch(() => {});
+  }, []);
+
+  // Separated Listeners:
+  // 1. Form Input pages: ZERO onSnapshot listeners (pure local state + auto-save draft to localStorage).
+  // 2. View-Only Dashboard / Laporan pages: direct onSnapshot on dashboards/{outletId} (or sync_manifest for All-Outlets Regional).
+  useEffect(() => {
+    if ((!user.isLoggedIn && !isPublicView) || !isViewOnlyOrReportModule) {
+      return;
+    }
+
+    const activeOutlet = user.selectedOutlet;
+    const isSingleOutletView = Boolean(user.isLoggedIn && activeOutlet && activeOutlet !== 'ALL' && !isPublicView);
+
+    if (isSingleOutletView && activeOutlet) {
+      const unsubscribeOutlet = subscribeOutletDocument(activeOutlet, ({ outletId, data, lastUpdatedBy, updatedAtIso }) => {
+        applySubmittedOutletSnapshot(outletId, data, { lastUpdatedBy, updatedAtIso });
+        setSyncStatus('online');
+      });
+      return () => {
+        unsubscribeOutlet();
+      };
+    }
 
     const runLightweightManifestCheck = () => {
       if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (!user.isLoggedIn && !isPublicView) return;
+      if (!isViewOnlyOrReportModeRef.current) return;
       syncLatestChangesIfNeeded({
         activeOutlet: selectedOutletRef.current,
         minIntervalMs: 35000
@@ -917,17 +1008,15 @@ const App: React.FC = () => {
       }).catch(() => {});
     };
 
-    const unsubscribeManifest = (user.isLoggedIn || isPublicView)
-      ? subscribeSyncManifest((manifest) => {
-          syncLatestChangesIfNeeded({
-            activeOutlet: selectedOutletRef.current,
-            manifestOverride: manifest
-          }).then((res) => {
-            applyDeltaSyncResult(res, false);
-            setSyncStatus('online');
-          }).catch(() => {});
-        })
-      : () => {};
+    const unsubscribeManifest = subscribeSyncManifest((manifest) => {
+      syncLatestChangesIfNeeded({
+        activeOutlet: selectedOutletRef.current,
+        manifestOverride: manifest
+      }).then((res) => {
+        applyDeltaSyncResult(res, false);
+        setSyncStatus('online');
+      }).catch(() => {});
+    });
 
     const handleVisibility = () => {
       if (document.visibilityState === 'visible') {
@@ -945,181 +1034,52 @@ const App: React.FC = () => {
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('focus', handleFocus);
     };
-  }, [user.isLoggedIn, isPublicView, applyDeltaSyncResult]);
+  }, [user.isLoggedIn, user.selectedOutlet, isPublicView, isViewOnlyOrReportModule, applyDeltaSyncResult, applySubmittedOutletSnapshot]);
+
+  // Load saved localStorage draft automatically when opening a Form Input page
+  useEffect(() => {
+    if (isViewOnlyOrReportModule || !user.isLoggedIn || !user.selectedOutlet || !isHydrated.current) return;
+    if (userEditedKeysRef.current.size > 0 || hasPendingSubmit) return;
+
+    const outletKey = user.selectedOutlet;
+    try {
+      const savedDraftStr = safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletKey}`);
+      if (!savedDraftStr) return;
+      const parsedDraft = JSON.parse(savedDraftStr);
+      if (!parsedDraft || typeof parsedDraft !== 'object') return;
+
+      if (parsedDraft.globalData && typeof parsedDraft.globalData === 'object') {
+        setGlobalDataState(prev => ({ ...prev, ...parsedDraft.globalData }));
+      }
+      if (parsedDraft.outletMonthlyData && typeof parsedDraft.outletMonthlyData === 'object') {
+        setOutletMonthlyDataState(prev => ({ ...prev, ...parsedDraft.outletMonthlyData }));
+      }
+      setHasPendingSubmit(true);
+    } catch {
+      // Ignore malformed draft
+    }
+  }, [isViewOnlyOrReportModule, user.isLoggedIn, user.selectedOutlet, hasPendingSubmit]);
 
   const mergedAllOutletsData = useMemo(() => {
     const activeNames = new Set(getActiveOutletNames());
     const merged: Record<string, any> = {};
 
-    // 1. Include all valid ACTIVE outlets from Firestore listener & server sync (allOutletsData)
+    // Strict Submit Rule: Regional & Cross-User reports ONLY display submitted Firestore/onSnapshot data (allOutletsData).
+    // Unsubmitted edits stay in local cache until the user presses Submit.
     Object.entries(allOutletsData).forEach(([oName, oVal]: [string, any]) => {
       if (oVal && !oVal.isDeleted && !isOutletInactive(oName)) {
         merged[oName] = { ...oVal, isDeleted: false };
       }
     });
 
-    // 2. Also ensure all configured active outlets exist in merged
     activeNames.forEach(name => {
       if (!isOutletInactive(name) && !merged[name]) {
         merged[name] = { monthlyData: {}, isDeleted: false };
       }
     });
 
-    // 3. If user is currently editing an ACTIVE outlet, merge active local state synchronously
-    // so any numbers entered in this outlet instantly reflect on the Regional Page!
-    if (user.selectedOutlet && !isOutletInactive(user.selectedOutlet)) {
-      // Find matching key (exact or case-insensitive)
-      const matchedKey = Object.keys(merged).find(
-        k => k.trim().toUpperCase() === user.selectedOutlet!.trim().toUpperCase()
-      ) || user.selectedOutlet;
-
-      const activeOutletData = { ...(merged[matchedKey] || {}) };
-      const monthlyDataMap = { ...(activeOutletData.monthlyData || {}) };
-
-      // Merge all months from outletMonthlyData
-      Object.entries(outletMonthlyData).forEach(([mKey, mVal]) => {
-        const rawMVal = (mVal as any) || {};
-        const mMerged = {
-          ...(activeOutletData[mKey] || {}),
-          ...rawMVal,
-          sales: rawMVal.sales || activeOutletData[mKey]?.sales || {},
-          dailyRecording: rawMVal.dailyRecording || rawMVal.sales?.dailyRecording || activeOutletData[mKey]?.dailyRecording || {},
-          dailyTargets: rawMVal.dailyTargets || rawMVal.sales?.dailyTargets || activeOutletData[mKey]?.dailyTargets || {},
-          expenses: rawMVal.expenses || activeOutletData[mKey]?.expenses || {},
-          dailyMainKitchenLedger: rawMVal.dailyMainKitchenLedger || activeOutletData[mKey]?.dailyMainKitchenLedger || {},
-          dailyMainStoreLedger: rawMVal.dailyMainStoreLedger || activeOutletData[mKey]?.dailyMainStoreLedger || {},
-          dailyChemicalLedger: rawMVal.dailyChemicalLedger || activeOutletData[mKey]?.dailyChemicalLedger || {},
-          dailyCashLedger: rawMVal.dailyCashLedger || activeOutletData[mKey]?.dailyCashLedger || {},
-          dailyCommodityLedger: rawMVal.dailyCommodityLedger || activeOutletData[mKey]?.dailyCommodityLedger || {},
-          dailyGuestSuppliesLedger: rawMVal.dailyGuestSuppliesLedger || activeOutletData[mKey]?.dailyGuestSuppliesLedger || {},
-          dailyCityLedger: rawMVal.dailyCityLedger || activeOutletData[mKey]?.dailyCityLedger || {},
-          dailyTgifLedger: rawMVal.dailyTgifLedger || activeOutletData[mKey]?.dailyTgifLedger || {},
-          dailySukandaLedger: rawMVal.dailySukandaLedger || activeOutletData[mKey]?.dailySukandaLedger || {},
-          dailyEverestLedger: rawMVal.dailyEverestLedger || activeOutletData[mKey]?.dailyEverestLedger || {},
-          dailyPanfilaLedger: rawMVal.dailyPanfilaLedger || activeOutletData[mKey]?.dailyPanfilaLedger || {},
-          dailyIkigaiLedger: rawMVal.dailyIkigaiLedger || activeOutletData[mKey]?.dailyIkigaiLedger || {},
-          dailyKebunkuLedger: rawMVal.dailyKebunkuLedger || activeOutletData[mKey]?.dailyKebunkuLedger || {},
-          dailySaungKubilLedger: rawMVal.dailySaungKubilLedger || activeOutletData[mKey]?.dailySaungKubilLedger || {},
-          monthlyCogsData: rawMVal.monthlyCogsData || activeOutletData[mKey]?.monthlyCogsData || {},
-          dailyQA: rawMVal.dailyQA || activeOutletData[mKey]?.dailyQA || {},
-          dailyGoogleReview: rawMVal.dailyGoogleReview || activeOutletData[mKey]?.dailyGoogleReview || {},
-          dailyBreakTime: rawMVal.dailyBreakTime || activeOutletData[mKey]?.dailyBreakTime || {},
-          staffList: rawMVal.staffList || globalData.staffList,
-          leaveRecords: rawMVal.leaveRecords || globalData.leaveRecords,
-          dailyAttendance: rawMVal.dailyAttendance || globalData.dailyAttendance,
-          dailyOvertime: rawMVal.dailyOvertime || globalData.dailyOvertime,
-          weeklyOvertime: rawMVal.weeklyOvertime || globalData.weeklyOvertime,
-          dailyExternalAudit: rawMVal.dailyExternalAudit || globalData.dailyExternalAudit,
-          dailyCPA: rawMVal.dailyCPA || globalData.dailyCPA,
-          dailyGSI: { ...(rawMVal.dailyGSI || {}), ...((globalData as any).dailyGSI || {}) },
-          guestComplaints: rawMVal.guestComplaints || globalData.guestComplaints,
-          manpowerData: rawMVal.manpowerData || globalData.manpowerData || currentData.manpowerData,
-          dailyVoidBills: rawMVal.dailyVoidBills || activeOutletData[mKey]?.dailyVoidBills || {},
-          voidBills: rawMVal.voidBills || activeOutletData[mKey]?.voidBills || [],
-        };
-        activeOutletData[mKey] = mMerged;
-        monthlyDataMap[mKey] = mMerged;
-      });
-
-      // Also ensure current active month is completely up to date with currentData with ZERO delay
-      const currMonthKey = String(filters.month !== undefined ? filters.month : new Date().getMonth());
-      const currentMonthMerged = {
-        ...(activeOutletData[currMonthKey] || {}),
-        ...(outletMonthlyData[currMonthKey] || {}),
-        ...currentData,
-        sales: currentData.sales || activeOutletData[currMonthKey]?.sales || {},
-        dailyRecording: currentData.sales?.dailyRecording || currentData.dailyRecording || activeOutletData[currMonthKey]?.dailyRecording || {},
-        dailyTargets: currentData.dailyTargets || currentData.sales?.dailyTargets || activeOutletData[currMonthKey]?.dailyTargets || {},
-        expenses: currentData.expenses || activeOutletData[currMonthKey]?.expenses || {},
-        dailyMainKitchenLedger: currentData.dailyMainKitchenLedger || activeOutletData[currMonthKey]?.dailyMainKitchenLedger || {},
-        dailyMainStoreLedger: currentData.dailyMainStoreLedger || activeOutletData[currMonthKey]?.dailyMainStoreLedger || {},
-        dailyChemicalLedger: currentData.dailyChemicalLedger || activeOutletData[currMonthKey]?.dailyChemicalLedger || {},
-        dailyCashLedger: currentData.dailyCashLedger || activeOutletData[currMonthKey]?.dailyCashLedger || {},
-        dailyCommodityLedger: currentData.dailyCommodityLedger || activeOutletData[currMonthKey]?.dailyCommodityLedger || {},
-        dailyGuestSuppliesLedger: currentData.dailyGuestSuppliesLedger || activeOutletData[currMonthKey]?.dailyGuestSuppliesLedger || {},
-        dailyCityLedger: currentData.dailyCityLedger || activeOutletData[currMonthKey]?.dailyCityLedger || {},
-        dailyTgifLedger: (currentData as any).dailyTgifLedger || activeOutletData[currMonthKey]?.dailyTgifLedger || {},
-        dailySukandaLedger: (currentData as any).dailySukandaLedger || activeOutletData[currMonthKey]?.dailySukandaLedger || {},
-        dailyEverestLedger: (currentData as any).dailyEverestLedger || activeOutletData[currMonthKey]?.dailyEverestLedger || {},
-        dailyPanfilaLedger: (currentData as any).dailyPanfilaLedger || activeOutletData[currMonthKey]?.dailyPanfilaLedger || {},
-        dailyIkigaiLedger: (currentData as any).dailyIkigaiLedger || activeOutletData[currMonthKey]?.dailyIkigaiLedger || {},
-        dailyKebunkuLedger: (currentData as any).dailyKebunkuLedger || activeOutletData[currMonthKey]?.dailyKebunkuLedger || {},
-        dailySaungKubilLedger: (currentData as any).dailySaungKubilLedger || activeOutletData[currMonthKey]?.dailySaungKubilLedger || {},
-        dailyGasLedger: (currentData as any).dailyGasLedger || activeOutletData[currMonthKey]?.dailyGasLedger || {},
-        dailyThirdPartyLedger: (currentData as any).dailyThirdPartyLedger || activeOutletData[currMonthKey]?.dailyThirdPartyLedger || {},
-        energyCost: (currentData as any).energyCost || activeOutletData[currMonthKey]?.energyCost || {},
-        monthlyCogsData: currentData.monthlyCogsData || activeOutletData[currMonthKey]?.monthlyCogsData || {},
-        dailyQA: currentData.dailyQA || activeOutletData[currMonthKey]?.dailyQA || {},
-        dailyGoogleReview: currentData.dailyGoogleReview || activeOutletData[currMonthKey]?.dailyGoogleReview || {},
-        dailyBreakTime: currentData.dailyBreakTime || activeOutletData[currMonthKey]?.dailyBreakTime || {},
-        staffList: globalData.staffList,
-        leaveRecords: globalData.leaveRecords,
-        dailyAttendance: globalData.dailyAttendance,
-        dailyOvertime: globalData.dailyOvertime,
-        weeklyOvertime: globalData.weeklyOvertime,
-        dailyExternalAudit: globalData.dailyExternalAudit,
-        dailyCPA: globalData.dailyCPA,
-        dailyGSI: { ...(activeOutletData[currMonthKey]?.dailyGSI || {}), ...((globalData as any).dailyGSI || {}), ...((currentData as any)?.dailyGSI || {}) },
-        guestComplaints: globalData.guestComplaints,
-        manpowerData: currentData.manpowerData || globalData.manpowerData,
-        dailyVoidBills: (currentData as any).dailyVoidBills || activeOutletData[currMonthKey]?.dailyVoidBills || {},
-        voidBills: (currentData as any).voidBills || activeOutletData[currMonthKey]?.voidBills || [],
-      };
-      activeOutletData[currMonthKey] = currentMonthMerged;
-      monthlyDataMap[currMonthKey] = currentMonthMerged;
-
-      // Attach root level properties for modules reading outlet-level root
-      activeOutletData.monthlyData = monthlyDataMap;
-      activeOutletData.sales = currentData.sales || activeOutletData.sales;
-      activeOutletData.dailyRecording = currentData.sales?.dailyRecording || currentData.dailyRecording || activeOutletData.dailyRecording;
-      activeOutletData.dailyTargets = currentData.dailyTargets || currentData.sales?.dailyTargets || activeOutletData.dailyTargets;
-      activeOutletData.expenses = currentData.expenses || activeOutletData.expenses;
-      activeOutletData.staffList = globalData.staffList;
-      activeOutletData.leaveRecords = globalData.leaveRecords;
-      activeOutletData.dailyAttendance = globalData.dailyAttendance;
-      activeOutletData.dailyOvertime = globalData.dailyOvertime;
-      activeOutletData.weeklyOvertime = globalData.weeklyOvertime;
-      activeOutletData.dailyExternalAudit = globalData.dailyExternalAudit;
-      activeOutletData.dailyCPA = globalData.dailyCPA;
-      activeOutletData.dailyVoidBills = (currentData as any).dailyVoidBills || activeOutletData.dailyVoidBills || {};
-      activeOutletData.voidBills = (currentData as any).voidBills || activeOutletData.voidBills || [];
-      activeOutletData.dailyGSI = (globalData as any).dailyGSI;
-      activeOutletData.guestComplaints = globalData.guestComplaints;
-      activeOutletData.manpowerData = currentData.manpowerData || globalData.manpowerData;
-      activeOutletData.monthlyCogsData = currentData.monthlyCogsData || activeOutletData.monthlyCogsData;
-      activeOutletData.dailyMainKitchenLedger = currentData.dailyMainKitchenLedger || activeOutletData.dailyMainKitchenLedger;
-      activeOutletData.dailyMainStoreLedger = currentData.dailyMainStoreLedger || activeOutletData.dailyMainStoreLedger;
-      activeOutletData.dailyChemicalLedger = currentData.dailyChemicalLedger || activeOutletData.dailyChemicalLedger;
-      activeOutletData.dailyCashLedger = currentData.dailyCashLedger || activeOutletData.dailyCashLedger;
-      activeOutletData.dailyCommodityLedger = currentData.dailyCommodityLedger || activeOutletData.dailyCommodityLedger;
-      activeOutletData.dailyGuestSuppliesLedger = currentData.dailyGuestSuppliesLedger || activeOutletData.dailyGuestSuppliesLedger;
-      activeOutletData.dailyCityLedger = currentData.dailyCityLedger || activeOutletData.dailyCityLedger;
-      activeOutletData.dailyTgifLedger = (currentData as any).dailyTgifLedger || activeOutletData.dailyTgifLedger;
-      activeOutletData.dailySukandaLedger = (currentData as any).dailySukandaLedger || activeOutletData.dailySukandaLedger;
-      activeOutletData.dailyEverestLedger = (currentData as any).dailyEverestLedger || activeOutletData.dailyEverestLedger;
-      activeOutletData.dailyPanfilaLedger = (currentData as any).dailyPanfilaLedger || activeOutletData.dailyPanfilaLedger;
-      activeOutletData.dailyIkigaiLedger = (currentData as any).dailyIkigaiLedger || activeOutletData.dailyIkigaiLedger;
-      activeOutletData.dailyKebunkuLedger = (currentData as any).dailyKebunkuLedger || activeOutletData.dailyKebunkuLedger;
-      activeOutletData.dailySaungKubilLedger = (currentData as any).dailySaungKubilLedger || activeOutletData.dailySaungKubilLedger;
-      activeOutletData.dailyGasLedger = (currentData as any).dailyGasLedger || activeOutletData.dailyGasLedger;
-      activeOutletData.dailyThirdPartyLedger = (currentData as any).dailyThirdPartyLedger || activeOutletData.dailyThirdPartyLedger;
-      activeOutletData.energyCost = (currentData as any).energyCost || activeOutletData.energyCost;
-      activeOutletData.dailyQA = currentData.dailyQA || activeOutletData.dailyQA;
-      activeOutletData.dailyGoogleReview = currentData.dailyGoogleReview || activeOutletData.dailyGoogleReview;
-      activeOutletData.dailyBreakTime = currentData.dailyBreakTime || activeOutletData.dailyBreakTime;
-      activeOutletData.logisticItems = currentData.logisticItems || activeOutletData.logisticItems || [];
-      activeOutletData.dailyLogisticRecords = currentData.dailyLogisticRecords || activeOutletData.dailyLogisticRecords || {};
-      activeOutletData.peminjamanRecords = currentData.peminjamanRecords || activeOutletData.peminjamanRecords || [];
-      activeOutletData.logisticBeginningStocks = currentData.logisticBeginningStocks || activeOutletData.logisticBeginningStocks || {};
-      activeOutletData.logisticPeriodPrices = currentData.logisticPeriodPrices || activeOutletData.logisticPeriodPrices || {};
-      
-      merged[matchedKey] = activeOutletData;
-      if (matchedKey !== user.selectedOutlet) {
-        merged[user.selectedOutlet] = activeOutletData;
-      }
-    }
     return merged;
-  }, [allOutletsData, user.selectedOutlet, outletMonthlyData, globalData, currentData, filters.month, outletConfigVersion]);
+  }, [allOutletsData, outletConfigVersion]);
 
   const outletRegionalData = useMemo(() => {
     if (!user.isLoggedIn || !user.selectedOutlet || user.selectedOutlet === 'ALL') {
@@ -1134,9 +1094,50 @@ const App: React.FC = () => {
     );
     const entry = matchedKey ? mergedAllOutletsData[matchedKey] : mergedAllOutletsData[targetOutlet];
     return {
-      [targetOutlet]: entry || { ...currentData, outlet: targetOutlet, isDeleted: false }
+      [targetOutlet]: entry || { monthlyData: {}, outlet: targetOutlet, isDeleted: false }
     };
-  }, [mergedAllOutletsData, user.isLoggedIn, user.selectedOutlet, currentData, outletConfigVersion]);
+  }, [mergedAllOutletsData, user.isLoggedIn, user.selectedOutlet, outletConfigVersion]);
+
+  const submittedMonthlyData = useMemo(() => {
+    const targetOutlet = user.selectedOutlet;
+    if (!targetOutlet || targetOutlet === 'ALL') return {};
+    const matchedKey = Object.keys(allOutletsData || {}).find(
+      k => k.trim().toUpperCase() === targetOutlet.trim().toUpperCase()
+    );
+    const outletDoc = matchedKey ? allOutletsData[matchedKey] : allOutletsData[targetOutlet];
+    if (!outletDoc) return {};
+    const mMap: Record<string, any> = {};
+    if (outletDoc.monthlyData && typeof outletDoc.monthlyData === 'object') {
+      Object.assign(mMap, outletDoc.monthlyData);
+    }
+    for (let m = 0; m < 12; m++) {
+      const k = String(m);
+      if (outletDoc[k] && typeof outletDoc[k] === 'object') {
+        mMap[k] = { ...(mMap[k] || {}), ...outletDoc[k] };
+      }
+    }
+    return mMap;
+  }, [allOutletsData, user.selectedOutlet]);
+
+  const submittedCurrentData = useMemo(() => {
+    const targetOutlet = user.selectedOutlet;
+    if (!targetOutlet || targetOutlet === 'ALL') return INITIAL_STATE;
+    const matchedKey = Object.keys(allOutletsData || {}).find(
+      k => k.trim().toUpperCase() === targetOutlet.trim().toUpperCase()
+    );
+    const outletDoc = matchedKey ? allOutletsData[matchedKey] : allOutletsData[targetOutlet];
+    if (!outletDoc) return INITIAL_STATE;
+    const mKey = filters.month;
+    const monthSlice = submittedMonthlyData[mKey] || {};
+    return {
+      ...INITIAL_STATE,
+      ...outletDoc,
+      ...monthSlice,
+      sales: monthSlice.sales || outletDoc.sales || INITIAL_STATE.sales,
+      dailyRecording: monthSlice.dailyRecording || monthSlice.sales?.dailyRecording || outletDoc.dailyRecording || {},
+      dailyTargets: monthSlice.dailyTargets || outletDoc.dailyTargets || {}
+    } as AppState;
+  }, [allOutletsData, submittedMonthlyData, user.selectedOutlet, filters.month]);
 
   const showToast = useCallback((message: string, type: 'success' | 'error' | 'info' = 'success') => {
     if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
@@ -1535,6 +1536,16 @@ const App: React.FC = () => {
         lastSyncedOutlet.current = nextOutletHashes;
         setGlobalDataState(hydratedGlobal);
         setOutletMonthlyData(rest || {});
+        setAllOutletsData(prev => ({
+          ...prev,
+          [outletKey]: {
+            ...(prev[outletKey] || {}),
+            ...cleanCloudSnapshot,
+            monthlyData: cleanCloudSnapshot.monthlyData || serverRest || {},
+            isDeleted: false
+          }
+        }));
+        setHasPendingSubmit(Boolean((hasPending || outletDraftData) && isLocalDraftNewerThanCloud));
         setLastSyncInfo({
           at: sCloudLastUpdated || getSyncManifestSnapshot().lastSyncAt || new Date().toISOString(),
           by: (cleanCloudSnapshot as any).lastUpdatedBy || getSyncManifestSnapshot().lastUpdatedBy || cleanEmail,
@@ -1643,111 +1654,132 @@ const App: React.FC = () => {
       }
     });
     
-    let gSuccess = false;
-    let oSuccess = false;
-    try {
-      await flushPendingOutletSaves(user.selectedOutlet!);
-      const [gRes, oRes] = await Promise.all([
-        saveGlobalData(user.email, globalToSync, oldGlobalData),
-        saveOutletData(
-          user.email,
-          user.selectedOutlet!,
-          outletMonthlyData,
-          oldOutletData,
-          Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
-          true,
-          {
-            explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
-            changedFeatureKeys: editedKeys,
-            skipNotification: !submitFeature && editedKeys.length === 0
-          }
-        )
-      ]);
-      gSuccess = gRes;
-      oSuccess = oRes;
-    } catch (err) {
-      console.error('[ForceSync] Sync error:', err);
-    }
+    const runForceSubmit = async (): Promise<boolean> => {
+      if (submitInFlightPromiseRef.current) {
+        return submitInFlightPromiseRef.current;
+      }
+      const p = (async () => {
+        let gSuccess = false;
+        let oSuccess = false;
+        try {
+          await flushPendingOutletSaves(user.selectedOutlet!);
+          const [gRes, oRes] = await Promise.all([
+            saveGlobalData(user.email, globalToSync, oldGlobalData),
+            saveOutletData(
+              user.email,
+              user.selectedOutlet!,
+              outletMonthlyData,
+              oldOutletData,
+              Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
+              true,
+              {
+                explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
+                changedFeatureKeys: editedKeys,
+                skipNotification: !submitFeature && editedKeys.length === 0
+              }
+            )
+          ]);
+          gSuccess = gRes;
+          oSuccess = oRes;
+        } catch (err) {
+          console.error('[SubmitSync] Sync error:', err);
+        }
 
-    if (gSuccess || oSuccess) {
-      userEditedKeysRef.current.clear();
-      pendingSubmitFeatureRef.current = null;
-      // Refresh all hashes on manual force sync
-      globalFields.forEach(field => {
-        lastSyncedGlobal.current[field] = JSON.stringify((globalData as any)[field]);
-      });
-      Object.keys(outletMonthlyData).forEach(monthKey => {
-        lastSyncedOutlet.current[monthKey] = JSON.stringify(outletMonthlyData[monthKey]);
-      });
-      persistSyncedHashes();
-      try {
-        const emailKey = user.email!.toLowerCase();
-        const outletKey = user.selectedOutlet!;
-        safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
-        safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
-        safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
-        safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
-        window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
-      } catch {}
+        if (gSuccess || oSuccess) {
+          userEditedKeysRef.current.clear();
+          pendingSubmitFeatureRef.current = null;
+          globalFields.forEach(field => {
+            lastSyncedGlobal.current[field] = JSON.stringify((globalData as any)[field]);
+          });
+          Object.keys(outletMonthlyData).forEach(monthKey => {
+            lastSyncedOutlet.current[monthKey] = JSON.stringify(outletMonthlyData[monthKey]);
+          });
+          persistSyncedHashes();
+          try {
+            const emailKey = user.email!.toLowerCase();
+            const outletKey = user.selectedOutlet!;
+            safeStorage.removeItem(`BARN_OUTLET_DRAFT_${outletKey}`);
+            safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletKey}`);
+            safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletKey}`);
+            safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletKey}`, 'false');
+            window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: outletKey } }));
+          } catch {}
 
-      const nowIso = new Date().toISOString();
-      const outletKeyForReport = user.selectedOutlet!;
-      setAllOutletsData(prev => {
-        const existingOutlet = prev[outletKeyForReport] || {};
-        return {
-          ...prev,
-          [outletKeyForReport]: {
-            ...existingOutlet,
-            ...outletMonthlyData,
-            ...globalData,
-            monthlyData: {
-              ...(existingOutlet.monthlyData || {}),
-              ...outletMonthlyData
-            },
-            lastUpdatedBy: user.email,
-            _lastUpdated: nowIso,
-            _updatedAtMs: Date.now(),
-            isDeleted: false
-          }
-        };
+          const nowIso = new Date().toISOString();
+          const outletKeyForReport = user.selectedOutlet!;
+          setAllOutletsData(prev => {
+            const existingOutlet = prev[outletKeyForReport] || {};
+            return {
+              ...prev,
+              [outletKeyForReport]: {
+                ...existingOutlet,
+                ...outletMonthlyData,
+                ...globalData,
+                monthlyData: {
+                  ...(existingOutlet.monthlyData || {}),
+                  ...outletMonthlyData
+                },
+                lastUpdatedBy: user.email,
+                _lastUpdated: nowIso,
+                _updatedAtMs: Date.now(),
+                isDeleted: false
+              }
+            };
+          });
+          setHasPendingSubmit(false);
+          setSyncStatus('online');
+          setLastSyncInfo({
+            at: nowIso,
+            by: user.email,
+            outlet: outletKeyForReport
+          });
+          return true;
+        } else {
+          setSyncStatus('error');
+          return false;
+        }
+      })().finally(() => {
+        submitInFlightPromiseRef.current = null;
       });
-      setSyncStatus('online');
-      setLastSyncInfo({
-        at: nowIso,
-        by: user.email,
-        outlet: outletKeyForReport
-      });
-      showToast("Data berhasil disubmit & langsung terupdate ke seluruh laporan!", "success");
-      return true;
+      submitInFlightPromiseRef.current = p;
+      return p;
+    };
+
+    const ok = await runForceSubmit();
+    if (ok) {
+      showToast("Data berhasil disubmit & langsung update ke seluruh laporan!", "success");
     } else {
-      setSyncStatus('error');
-      showToast("Gagal melakukan sinkronisasi data. Periksa koneksi internet Anda.", "error");
-      return false;
+      showToast("Gagal mengirim submit. Data aman di cache lokal, silakan tekan Submit ulang.", "error");
     }
+    return ok;
   }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes]);
 
-  // Real-time spreadsheet-like submit and sync trigger from any outlet feature
+  // Manual Submit & onSnapshot Sync trigger from any outlet feature
   useEffect(() => {
     const handleSubmitSyncFeature = async (e: any) => {
       const featureName = e?.detail?.featureName || 'Fitur';
       isPrioritySync.current = true;
       pendingSubmitFeatureRef.current = featureName;
       let ok = false;
-      if (flushPendingSyncRef.current) {
+      if (submitInFlightPromiseRef.current) {
+        ok = await submitInFlightPromiseRef.current;
+      } else if (flushPendingSyncRef.current) {
         ok = await flushPendingSyncRef.current();
       } else {
         ok = await forceSync();
       }
       if (ok) {
-        showToast(`Data ${featureName} berhasil disubmit & langsung terupdate ke seluruh laporan!`, 'success');
+        setHasPendingSubmit(false);
+        showToast(`Data ${featureName} berhasil disubmit & langsung update ke seluruh laporan & semua user!`, 'success');
       } else {
-        showToast(`Data ${featureName} tersimpan di lokal. Sinkronisasi server sedang berjalan.`, 'info');
+        showToast(`Data ${featureName} masih tersimpan di cache lokal. Klik Submit ulang saat koneksi stabil.`, 'error');
       }
     };
     window.addEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
     return () => window.removeEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
   }, [forceSync, showToast]);
 
+  // Local draft cache & explicit Submit-only Firestore synchronization
   useEffect(() => {
     if (!user.isLoggedIn || !user.selectedOutlet) return;
     
@@ -1780,7 +1812,6 @@ const App: React.FC = () => {
       const currentVal = outletMonthlyData[monthKey];
       const currentHash = JSON.stringify(currentVal);
       if (currentHash !== lastSyncedOutlet.current[monthKey]) {
-        // Prevent saving empty month data if cloud previously had data
         if (!currentVal || Object.keys(currentVal).length === 0) {
           if (lastSyncedOutlet.current[monthKey] && lastSyncedOutlet.current[monthKey] !== '{}') {
             console.warn(`[Sync Protection] Blocked accidental wiping of month ${monthKey}`);
@@ -1797,10 +1828,11 @@ const App: React.FC = () => {
 
     if (!globalChanged && !outletChanged) {
       flushPendingSyncRef.current = null;
+      setHasPendingSubmit(false);
       return;
     }
 
-    // SAVE LATEST LOCAL draft & pending changes per outletId to survive refresh/offline/browser close
+    // ALWAYS save draft to localStorage cache per outletId, but NEVER push to Firestore/reports until Submit!
     try {
       const emailKey = user.email!.toLowerCase();
       const outletKey = user.selectedOutlet!;
@@ -1816,139 +1848,150 @@ const App: React.FC = () => {
       console.error('[Offline Backup] Local save error:', e);
     }
 
+    setHasPendingSubmit(true);
+
     if (quotaExceededState) {
       setSyncStatus('error');
       return;
     }
 
-    setSyncStatus('syncing');
     if (syncTimeout.current) clearTimeout(syncTimeout.current);
     
     const targetOutletId = user.selectedOutlet!;
     const performSync = async (forcePriority: boolean = false): Promise<boolean> => {
-      const oldOutletData: Record<string, any> = {};
-      Object.keys(changedMonths).forEach(monthKey => {
-        if (lastSyncedOutlet.current[monthKey]) {
-          try {
-            oldOutletData[monthKey] = JSON.parse(lastSyncedOutlet.current[monthKey]);
-          } catch (e) {
-            oldOutletData[monthKey] = undefined;
-          }
-        }
-      });
-
-      // Mirror root-compatible feature keys if they changed in any updated month
-      const extraPayloadToSync: Record<string, any> = globalChanged ? { ...changedGlobalFields } : {};
-      const rootFeatureKeys = [
-        'logisticItems', 'logisticBeginningStocks', 'dailyLogisticRecords',
-        'peminjamanRecords', 'logisticPeriodPrices', 'monthlyCogsData', 'customSuppliers',
-        'promoSettings', 'bankingPromos', 'dailyStrategy', 'dailyVoidBills',
-        'dailyComplimentaryLedger', 'dailyCityLedger', 'dailyGasLedger',
-        'dailyChemicalLedger', 'dailyCommodityLedger', 'dailyMainStoreLedger',
-        'dailyMainKitchenLedger', 'dailyCashLedger', 'dailySukandaLedger',
-        'dailyTgifLedger', 'dailySaungKubilLedger', 'dailyEverestLedger',
-        'dailyIkigaiLedger', 'dailyPanfilaLedger', 'dailyKebunkuLedger',
-        'dailyThirdPartyLedger', 'dailyBreakTime', 'dailyGuestSuppliesLedger',
-        'dailyTargets', 'dailySales', 'dailyRecording', 'sales',
-        'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
-      ];
-      Object.entries(changedMonths).forEach(([mKey, mVal]) => {
-        if (!mVal || typeof mVal !== 'object') return;
-        const oldMVal = oldOutletData[mKey];
-        rootFeatureKeys.forEach(rk => {
-          if (mVal[rk] !== undefined && JSON.stringify(mVal[rk]) !== JSON.stringify(oldMVal?.[rk])) {
-            extraPayloadToSync[rk] = mVal[rk];
-          }
-        });
-      });
-
-      const isPriority = Boolean(forcePriority || isPrioritySync.current);
-      isPrioritySync.current = false;
-      const editedKeys = Array.from<string>(userEditedKeysRef.current);
-      const submitFeature = pendingSubmitFeatureRef.current;
-
-      let oSuccess = false;
-      try {
-        oSuccess = await saveOutletData(
-          user.email,
-          targetOutletId,
-          changedMonths,
-          oldOutletData,
-          Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
-          isPriority,
-          {
-            explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
-            changedFeatureKeys: editedKeys,
-            skipNotification: !submitFeature && editedKeys.length === 0
-          }
-        );
-      } catch (syncErr) {
-        console.error(`[AutoSync] Save failed for ${targetOutletId}:`, syncErr);
-        oSuccess = false;
+      if (submitInFlightPromiseRef.current) {
+        return submitInFlightPromiseRef.current;
       }
-
-      if (oSuccess) {
-        editedKeys.forEach(k => userEditedKeysRef.current.delete(k));
-        if (submitFeature && pendingSubmitFeatureRef.current === submitFeature) {
-          pendingSubmitFeatureRef.current = null;
-        }
-        if (globalChanged) {
-          Object.keys(changedGlobalFields).forEach(field => {
-            lastSyncedGlobal.current[field] = JSON.stringify(changedGlobalFields[field]);
-          });
-        }
-        if (outletChanged) {
-          Object.keys(changedMonths).forEach(monthKey => {
-            lastSyncedOutlet.current[monthKey] = JSON.stringify(changedMonths[monthKey]);
-          });
-        }
-        if (flushPendingSyncRef.current === flushRunner) {
-          flushPendingSyncRef.current = null;
-        }
-        const nowIso = new Date().toISOString();
-        setAllOutletsData(prev => {
-          const existingOutlet = prev[targetOutletId] || {};
-          return {
-            ...prev,
-            [targetOutletId]: {
-              ...existingOutlet,
-              ...outletMonthlyData,
-              ...(globalChanged ? changedGlobalFields : {}),
-              monthlyData: {
-                ...(existingOutlet.monthlyData || {}),
-                ...outletMonthlyData
-              },
-              lastUpdatedBy: user.email,
-              _lastUpdated: nowIso,
-              _updatedAtMs: Date.now(),
-              isDeleted: false
+      const p = (async () => {
+        setSyncStatus('syncing');
+        const oldOutletData: Record<string, any> = {};
+        Object.keys(changedMonths).forEach(monthKey => {
+          if (lastSyncedOutlet.current[monthKey]) {
+            try {
+              oldOutletData[monthKey] = JSON.parse(lastSyncedOutlet.current[monthKey]);
+            } catch (e) {
+              oldOutletData[monthKey] = undefined;
             }
-          };
+          }
         });
-        setSyncStatus('online');
-        setLastSyncInfo({
-          at: nowIso,
-          by: user.email,
-          outlet: targetOutletId
+
+        const extraPayloadToSync: Record<string, any> = globalChanged ? { ...changedGlobalFields } : {};
+        const rootFeatureKeys = [
+          'logisticItems', 'logisticBeginningStocks', 'dailyLogisticRecords',
+          'peminjamanRecords', 'logisticPeriodPrices', 'monthlyCogsData', 'customSuppliers',
+          'promoSettings', 'bankingPromos', 'dailyStrategy', 'dailyVoidBills',
+          'dailyComplimentaryLedger', 'dailyCityLedger', 'dailyGasLedger',
+          'dailyChemicalLedger', 'dailyCommodityLedger', 'dailyMainStoreLedger',
+          'dailyMainKitchenLedger', 'dailyCashLedger', 'dailySukandaLedger',
+          'dailyTgifLedger', 'dailySaungKubilLedger', 'dailyEverestLedger',
+          'dailyIkigaiLedger', 'dailyPanfilaLedger', 'dailyKebunkuLedger',
+          'dailyThirdPartyLedger', 'dailyBreakTime', 'dailyGuestSuppliesLedger',
+          'dailyTargets', 'dailySales', 'dailyRecording', 'sales',
+          'googleReview', 'dailyGoogleReview', 'dailyQA', 'energyCost'
+        ];
+        Object.entries(changedMonths).forEach(([mKey, mVal]) => {
+          if (!mVal || typeof mVal !== 'object') return;
+          const oldMVal = oldOutletData[mKey];
+          rootFeatureKeys.forEach(rk => {
+            if (mVal[rk] !== undefined && JSON.stringify(mVal[rk]) !== JSON.stringify(oldMVal?.[rk])) {
+              extraPayloadToSync[rk] = mVal[rk];
+            }
+          });
         });
-        persistSyncedHashes();
-        
-        // Clear draft & pending items only after Firestore confirms persistence
+
+        const isPriority = Boolean(forcePriority || isPrioritySync.current);
+        isPrioritySync.current = false;
+        const editedKeys = Array.from<string>(userEditedKeysRef.current);
+        const submitFeature = pendingSubmitFeatureRef.current;
+
+        let oSuccess = false;
         try {
-          const emailKey = user.email!.toLowerCase();
-          safeStorage.removeItem(`BARN_OUTLET_DRAFT_${targetOutletId}`);
-          safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${targetOutletId}`);
-          safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${targetOutletId}`);
-          safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${targetOutletId}`, 'false');
-          window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: targetOutletId } }));
-        } catch (e) {
-          // Ignore
+          oSuccess = await saveOutletData(
+            user.email,
+            targetOutletId,
+            changedMonths,
+            oldOutletData,
+            Object.keys(extraPayloadToSync).length > 0 ? extraPayloadToSync : undefined,
+            isPriority,
+            {
+              explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
+              changedFeatureKeys: editedKeys,
+              skipNotification: !submitFeature && editedKeys.length === 0
+            }
+          );
+        } catch (syncErr) {
+          console.error(`[SubmitSync] Save failed for ${targetOutletId}:`, syncErr);
+          oSuccess = false;
         }
-        return true;
-      } else {
-        setSyncStatus('error');
-        return false;
-      }
+
+        if (oSuccess) {
+          editedKeys.forEach(k => userEditedKeysRef.current.delete(k));
+          if (submitFeature && pendingSubmitFeatureRef.current === submitFeature) {
+            pendingSubmitFeatureRef.current = null;
+          }
+          if (globalChanged) {
+            Object.keys(changedGlobalFields).forEach(field => {
+              lastSyncedGlobal.current[field] = JSON.stringify(changedGlobalFields[field]);
+            });
+          }
+          if (outletChanged) {
+            Object.keys(changedMonths).forEach(monthKey => {
+              lastSyncedOutlet.current[monthKey] = JSON.stringify(changedMonths[monthKey]);
+            });
+          }
+          if (flushPendingSyncRef.current === flushRunner) {
+            flushPendingSyncRef.current = null;
+          }
+          const nowIso = new Date().toISOString();
+          setAllOutletsData(prev => {
+            const existingOutlet = prev[targetOutletId] || {};
+            return {
+              ...prev,
+              [targetOutletId]: {
+                ...existingOutlet,
+                ...outletMonthlyData,
+                ...(globalChanged ? changedGlobalFields : {}),
+                monthlyData: {
+                  ...(existingOutlet.monthlyData || {}),
+                  ...outletMonthlyData
+                },
+                lastUpdatedBy: user.email,
+                _lastUpdated: nowIso,
+                _updatedAtMs: Date.now(),
+                isDeleted: false
+              }
+            };
+          });
+          setHasPendingSubmit(false);
+          setSyncStatus('online');
+          setLastSyncInfo({
+            at: nowIso,
+            by: user.email,
+            outlet: targetOutletId
+          });
+          persistSyncedHashes();
+          
+          // Clear draft & pending items only after Firestore confirms Submit persistence
+          try {
+            const emailKey = user.email!.toLowerCase();
+            safeStorage.removeItem(`BARN_OUTLET_DRAFT_${targetOutletId}`);
+            safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${targetOutletId}`);
+            safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${targetOutletId}`);
+            safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${targetOutletId}`, 'false');
+            window.dispatchEvent(new CustomEvent('appOutletSaveSucceeded', { detail: { outlet: targetOutletId } }));
+          } catch (e) {
+            // Ignore
+          }
+          return true;
+        } else {
+          setSyncStatus('error');
+          return false;
+        }
+      })().finally(() => {
+        submitInFlightPromiseRef.current = null;
+      });
+      submitInFlightPromiseRef.current = p;
+      return p;
     };
 
     const flushRunner = async (): Promise<boolean> => {
@@ -1964,10 +2007,10 @@ const App: React.FC = () => {
     const runPriorityNow = isPrioritySync.current;
     flushPendingSyncRef.current = flushRunner;
 
+    // Strict Manual Submit Rule: ONLY write to Firestore when an explicit Submit button triggered priority sync
     if (runPriorityNow) {
+      isPrioritySync.current = false;
       performSync(true);
-    } else {
-      syncTimeout.current = setTimeout(() => performSync(false), 800);
     }
 
     return () => {
@@ -1975,7 +2018,7 @@ const App: React.FC = () => {
     };
   }, [globalData, outletMonthlyData, user.email, user.isLoggedIn, user.selectedOutlet, syncTrigger, persistSyncedHashes, quotaExceededState]);
 
-  // Flush uncommitted data & immediately release outlet/email locks when closing the app or tab
+  // Immediately release outlet/email locks when closing the app or tab (do NOT auto-submit unsubmitted drafts)
   useEffect(() => {
     const triggerUnloadRelease = () => {
       if (!user.isLoggedIn) return;
@@ -1986,10 +2029,6 @@ const App: React.FC = () => {
     };
 
     const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      if (flushPendingSyncRef.current) {
-        flushPendingSyncRef.current().catch(() => {});
-      }
-      flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
       triggerUnloadRelease();
       if (syncStatus === 'syncing') {
         e.preventDefault();
@@ -1998,10 +2037,6 @@ const App: React.FC = () => {
     };
 
     const handlePageHide = () => {
-      if (flushPendingSyncRef.current) {
-        flushPendingSyncRef.current().catch(() => {});
-      }
-      flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
       triggerUnloadRelease();
     };
 
@@ -2066,23 +2101,6 @@ const App: React.FC = () => {
       clearInterval(interval);
     };
   }, [user.isLoggedIn]);
-
-  // Flush uncommitted local changes when tab hides; never auto-refresh/overwrite outlet forms on tab switch
-  useEffect(() => {
-    const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        if (flushPendingSyncRef.current) {
-          flushPendingSyncRef.current().catch(() => {});
-        }
-        flushPendingOutletSaves(user.selectedOutlet).catch(() => {});
-      }
-    };
-
-    document.addEventListener('visibilitychange', handleVisibilityChange);
-    return () => {
-      document.removeEventListener('visibilitychange', handleVisibilityChange);
-    };
-  }, [user.isLoggedIn, user.email, user.selectedOutlet]);
 
   useEffect(() => {
     let monthIdx = parseInt(filters.month);
@@ -2391,16 +2409,12 @@ const App: React.FC = () => {
         safeStorage.getItem('BARN_SELECTED_OUTLET') ||
         '';
 
-      if (flushPendingSyncRef.current) {
+      if (submitInFlightPromiseRef.current) {
         await Promise.race([
-          flushPendingSyncRef.current().catch(() => {}),
+          submitInFlightPromiseRef.current.catch(() => {}),
           new Promise(resolve => setTimeout(resolve, 1500))
         ]);
       }
-      await Promise.race([
-        flushPendingOutletSaves(outletToRelease || user.selectedOutlet).catch(() => {}),
-        new Promise(resolve => setTimeout(resolve, 1000))
-      ]);
 
       await Promise.race([
         Promise.all([
@@ -2431,6 +2445,7 @@ const App: React.FC = () => {
       // 3. Reset state so LoginModule renders cleanly
       userEditedKeysRef.current.clear();
       pendingSubmitFeatureRef.current = null;
+      setHasPendingSubmit(false);
       setIsPublicView(false);
       setUser({ email: '', isLoggedIn: false, selectedOutlet: undefined });
       setIsAdmin(false);
@@ -2562,7 +2577,9 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (!isAuthReady) return;
-    if (!user.isLoggedIn && !isPublicView) {
+    // Only fetch all outlets in Regional/ALL mode or Public view; single-outlet login already uses getDoc once via fetchUserData
+    const needsAllOutlets = isPublicView || (user.isLoggedIn && (!user.selectedOutlet || user.selectedOutlet === 'ALL'));
+    if (!needsAllOutlets) {
       setIsAllOutletsLoading(false);
       return;
     }
@@ -2589,7 +2606,7 @@ const App: React.FC = () => {
     return () => {
       isCancelled = true;
     };
-  }, [isAuthReady, user.isLoggedIn, isPublicView]);
+  }, [isAuthReady, user.isLoggedIn, user.selectedOutlet, isPublicView]);
 
   // Automatically fetch fresh data from all outlets when Regional page is opened (only in unlocked Regional mode)
   useEffect(() => {
@@ -2608,9 +2625,6 @@ const App: React.FC = () => {
   const handleRefreshRegional = useCallback(async () => {
     setIsAllOutletsLoading(true);
     try {
-      if (flushPendingSyncRef.current) {
-        await flushPendingSyncRef.current().catch(() => {});
-      }
       const fresh = await fetchAllOutletsData();
       if (fresh && Object.keys(fresh).length > 0) {
         setAllOutletsData(prev => ({ ...prev, ...fresh }));
@@ -2656,11 +2670,6 @@ const App: React.FC = () => {
   );
 
   const handleModuleSelect = (module: ModuleType, tab?: any) => {
-    // Instantly flush pending sync to Firestore so Regional data is 100% up-to-date
-    if (flushPendingSyncRef.current) {
-      flushPendingSyncRef.current().catch(console.error);
-    }
-    flushPendingOutletSaves(user.selectedOutlet).catch(console.error);
 
     if (tab === 'REKAPAN_PATTY_CASH') {
       setActiveModule(ModuleType.REGIONAL_REPORT);
@@ -2843,7 +2852,7 @@ const App: React.FC = () => {
             selectedOutlet={user.selectedOutlet!}
           />;
         case ModuleType.REKAPAN:
-          return <ReportingModule data={currentData} filters={filters} selectedOutlet={user.selectedOutlet!} allMonthlyData={outletMonthlyData} />;
+          return <ReportingModule data={submittedCurrentData} filters={filters} selectedOutlet={user.selectedOutlet!} allMonthlyData={submittedMonthlyData} />;
         case ModuleType.OVERTIME:
           return <OvertimeModule 
             data={currentData} 
@@ -2895,15 +2904,12 @@ const App: React.FC = () => {
         case ModuleType.REGIONAL_REPORT: {
           const isOutletLocked = Boolean(user.isLoggedIn && user.selectedOutlet && user.selectedOutlet !== 'ALL');
           return <RegionalManagerModule 
-            data={currentData} 
+            data={submittedCurrentData} 
             allOutletsData={isOutletLocked ? outletRegionalData : mergedAllOutletsData}
             isLoading={isOutletLocked ? false : isAllOutletsLoading}
             selectedMonth={filters.month !== undefined && !isNaN(parseInt(filters.month)) ? parseInt(filters.month) : new Date().getMonth()}
             selectedYear={filters.year !== undefined && !isNaN(parseInt(filters.year)) ? parseInt(filters.year) : new Date().getFullYear()}
             onPeriodChange={(m, y) => {
-              if (flushPendingSyncRef.current) {
-                flushPendingSyncRef.current().catch(console.error);
-              }
               const validMonth = (!isNaN(Number(m)) && Number(m) >= 0 && Number(m) <= 11) ? Number(m) : new Date().getMonth();
               const validYear = (!isNaN(Number(y)) && Number(y) >= 2020) ? Number(y) : new Date().getFullYear();
               setFilters(prev => ({ ...prev, month: validMonth.toString(), year: validYear.toString() }));
@@ -2969,7 +2975,7 @@ const App: React.FC = () => {
             onFilterChange={setFilters}
             onHome={() => handleModuleSelect(ModuleType.DASHBOARD)}
             onRefresh={() => {}}
-            onForceSync={forceSync}
+            onForceSync={() => {}}
             onAdminToggle={toggleAdminMode}
             onLogout={() => handleLogout('manual')}
             onShare={handleShare}
@@ -2981,6 +2987,7 @@ const App: React.FC = () => {
             lastSyncAt={lastSyncInfo.at}
             lastUpdatedBy={lastSyncInfo.by}
             isRefreshing={isRefreshing}
+            hasPendingSubmit={hasPendingSubmit}
             notifications={[...birthdayNotifications, ...notifications]}
             toast={toast}
           />

@@ -227,6 +227,9 @@ const ReceivingSheetModule: React.FC<Props> = ({
           customSuppliers: updated
         };
       });
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Custom Supplier Receiving' } }));
+      }, 60);
     }
 
     try {
@@ -252,6 +255,9 @@ const ReceivingSheetModule: React.FC<Props> = ({
         ...prev,
         customSuppliers: (prev.customSuppliers || []).filter(s => s.id !== supplierId)
       }));
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Custom Supplier Receiving' } }));
+      }, 60);
     }
     try {
       if (typeof window !== 'undefined') {
@@ -754,6 +760,9 @@ const ReceivingSheetModule: React.FC<Props> = ({
       };
       return next;
     });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Inventory & Pengurangan Receiving' } }));
+    }, 60);
 
     try {
       if (typeof window !== 'undefined') {
@@ -795,7 +804,10 @@ const ReceivingSheetModule: React.FC<Props> = ({
       };
       return next;
     });
-    showToast?.("Data Realisasi 4 Kategori Cost berhasil diperbarui.", "success");
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Realisasi Cost Receiving' } }));
+    }, 60);
+    showToast?.("Data Realisasi 4 Kategori Cost berhasil disubmit.", "success");
     setShowCategoryModal(false);
   };
 

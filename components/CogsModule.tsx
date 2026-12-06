@@ -548,8 +548,11 @@ export const CogsModule: React.FC<Props> = ({
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'COGS' } }));
+    }, 60);
     if (showToast) {
-      showToast('Alokasi belanja supplier per divisi berhasil disimpan ke COGS!', 'success');
+      showToast('Alokasi belanja supplier per divisi berhasil disubmit ke COGS!', 'success');
     }
   };
 
@@ -1887,8 +1890,11 @@ export const CogsModule: React.FC<Props> = ({
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Strategi COGS' } }));
+    }, 60);
     if (showToast) {
-      showToast(`Tabel Strategi Target Sales (${percepatanPercent}% Percepatan / ${penyeimbangPercent}% Penyeimbang) berhasil disimpan!`, 'success');
+      showToast(`Tabel Strategi Target Sales (${percepatanPercent}% Percepatan / ${penyeimbangPercent}% Penyeimbang) berhasil disubmit!`, 'success');
     }
   };
 
@@ -1970,8 +1976,11 @@ ${sc.isRecorded ? `- Realisasi Total Sales : Rp.${sc.actualTotal.toLocaleString(
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Alokasi Divisi COGS' } }));
+    }, 60);
     if (showToast) {
-      showToast('Pengaturan persentase alokasi sisa budget belanja divisi berhasil disimpan!', 'success');
+      showToast('Pengaturan persentase alokasi sisa budget belanja divisi berhasil disubmit!', 'success');
     }
   };
 
@@ -2018,9 +2027,12 @@ ${sc.isRecorded ? `- Realisasi Total Sales : Rp.${sc.actualTotal.toLocaleString(
     };
 
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Parameter COGS' } }));
+    }, 60);
     setIsConfigOpen(false);
     if (showToast) {
-      showToast('Parameter COGS & Budget Belanja berhasil disimpan!', 'success');
+      showToast('Parameter COGS & Budget Belanja berhasil disubmit!', 'success');
     }
   };
 
@@ -2056,6 +2068,9 @@ ${sc.isRecorded ? `- Realisasi Total Sales : Rp.${sc.actualTotal.toLocaleString(
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Opening Inventory COGS' } }));
+    }, 60);
     if (showToast) {
       showToast(`Stok Awal (Opening Inventory) Rp ${openingInventory.toLocaleString('id-ID')} berhasil disubmit & disimpan!`, 'success');
     }
@@ -2094,6 +2109,9 @@ ${sc.isRecorded ? `- Realisasi Total Sales : Rp.${sc.actualTotal.toLocaleString(
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Closing Inventory COGS' } }));
+    }, 60);
     if (showToast) {
       showToast(`Persentase Stok Akhir ${closingInvPercent}% (Rp ${closingInventory.toLocaleString('id-ID')}) berhasil disubmit & disimpan!`, 'success');
     }
@@ -2133,8 +2151,11 @@ ${sc.isRecorded ? `- Realisasi Total Sales : Rp.${sc.actualTotal.toLocaleString(
       [monthKey]: updatedMonthlyCogs
     };
     onUpdate({ monthlyCogsData: newMonthlyCogsData });
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Inventory COGS' } }));
+    }, 60);
     if (showToast) {
-      showToast(`Stok Awal Rp ${openingInventory.toLocaleString('id-ID')} & Persentase Stok Akhir ${closingInvPercent}% (Rp ${closingInventory.toLocaleString('id-ID')}) berhasil disimpan!`, 'success');
+      showToast(`Stok Awal Rp ${openingInventory.toLocaleString('id-ID')} & Persentase Stok Akhir ${closingInvPercent}% (Rp ${closingInventory.toLocaleString('id-ID')}) berhasil disubmit!`, 'success');
     }
   };
 
@@ -2730,7 +2751,10 @@ ${calculationModel.divisionList.map(div => `- ${div.name} (${div.percent}%) Dari
         [monthKey]: updated
       }
     });
-    if (showToast) showToast('Target Budget Alokasi Belanja berhasil disimpan!', 'success');
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Budget Belanja COGS' } }));
+    }, 60);
+    if (showToast) showToast('Target Budget Alokasi Belanja berhasil disubmit!', 'success');
   };
 
   // Filtered rows for display

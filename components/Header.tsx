@@ -19,6 +19,7 @@ interface Props {
   lastSyncAt?: string | null;
   lastUpdatedBy?: string | null;
   isRefreshing?: boolean;
+  hasPendingSubmit?: boolean;
   notifications: Notification[];
   toast?: { message: string; type: 'success' | 'error' | 'info' } | null;
   onSidebarToggle?: () => void;
@@ -28,7 +29,7 @@ interface Props {
 const Header: React.FC<Props> = ({ 
   filters, onFilterChange, onHome, 
   onRefresh, onForceSync, onAdminToggle, onLogout, onShare, onModuleSelect, activeModule, isAdmin, 
-  user, syncStatus, lastSyncAt, lastUpdatedBy, isRefreshing, notifications, toast,
+  user, syncStatus, lastSyncAt, lastUpdatedBy, isRefreshing, hasPendingSubmit, notifications, toast,
   onSidebarToggle, showSidebarToggle
 }) => {
   const [currentNotifIndex, setCurrentNotifIndex] = useState(0);
@@ -116,12 +117,19 @@ const Header: React.FC<Props> = ({
   const getStatusConfig = () => {
     switch (syncStatus) {
       case 'syncing':
-        return { icon: 'fa-cloud-upload-alt animate-pulse', color: 'text-amber-300', label: 'Menyimpan...' };
+        return { icon: 'fa-cloud-upload-alt animate-pulse', color: 'text-amber-300', label: 'Mengirim Submit...' };
       case 'offline':
-        return { icon: 'fa-plane', color: 'text-slate-500', label: 'Offline' };
+        return { icon: 'fa-plane', color: 'text-slate-400', label: 'Offline (Cache Lokal)' };
       case 'error':
-        return { icon: 'fa-exclamation-circle', color: 'text-red-400', label: 'Gangguan Sync' };
+        return { icon: 'fa-exclamation-circle', color: 'text-amber-400', label: 'Menunggu Submit Ulang' };
       default:
+        if (hasPendingSubmit) {
+          return {
+            icon: 'fa-pen-to-square',
+            color: 'text-amber-300',
+            label: 'Draft Lokal • Klik Submit'
+          };
+        }
         return {
           icon: 'fa-check-circle',
           color: 'text-emerald-400',
@@ -131,9 +139,11 @@ const Header: React.FC<Props> = ({
   };
 
   const status = getStatusConfig();
-  const syncTooltip = lastSyncAt
-    ? `Live Sync onSnapshot Aktif (${formattedSyncTime})${lastUpdatedBy ? ` • Update terakhir oleh ${lastUpdatedBy}` : ''} — Otomatis update setelah Submit`
-    : 'Live Sync onSnapshot Aktif — Data otomatis terupdate ke seluruh laporan setelah Submit';
+  const syncTooltip = hasPendingSubmit
+    ? 'Ada perubahan di cache lokal yang belum disubmit — Tekan tombol Submit di menu untuk update ke seluruh laporan & semua user'
+    : lastSyncAt
+      ? `Live Sync onSnapshot Aktif (${formattedSyncTime})${lastUpdatedBy ? ` • Update terakhir oleh ${lastUpdatedBy}` : ''} — Update langsung setelah Submit`
+      : 'Live Sync onSnapshot Aktif — Data langsung terupdate ke seluruh laporan & semua user setelah menekan Submit';
 
   return (
     <div className="flex flex-col gap-1 mb-4">
@@ -238,12 +248,13 @@ const Header: React.FC<Props> = ({
         </button>
 
         <button 
-          onClick={onForceSync}
-          disabled={syncStatus === 'syncing' || isRefreshing}
-          className={`p-3 rounded-xl bg-emerald-600/10 hover:bg-emerald-600/20 text-emerald-400 border border-emerald-500/10 transition-all flex items-center justify-center shrink-0 ${syncStatus === 'syncing' ? 'opacity-50 cursor-not-allowed' : ''}`}
-          title="Sync to Cloud Now"
+          type="button"
+          disabled={true}
+          className="p-3 rounded-xl bg-slate-800/50 text-slate-500 border border-white/5 opacity-45 cursor-not-allowed flex items-center justify-center shrink-0 relative"
+          title="Tombol Sync dinonaktifkan — Tekan tombol Submit di masing-masing menu agar data langsung update ke seluruh laporan & semua user"
         >
-          <i className={`fas fa-cloud-upload-alt text-sm ${syncStatus === 'syncing' ? 'animate-bounce' : ''}`}></i>
+          <i className={`fas fa-cloud-upload-alt text-sm ${syncStatus === 'syncing' ? 'animate-bounce text-emerald-400' : ''}`}></i>
+          <i className="fas fa-lock text-[7px] absolute bottom-1.5 right-1.5 text-amber-400/80"></i>
         </button>
 
         <button 

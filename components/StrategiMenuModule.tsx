@@ -766,17 +766,12 @@ export const StrategiMenuModule: React.FC<Props> = ({
         [selectedDate]: newRecord
       };
 
-      onUpdate({ dailyStrategy: updatedDailyStrategy }, undefined, true);
+      onUpdate({ dailyStrategy: updatedDailyStrategy });
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Strategi Menu' } }));
+      }, 60);
 
-      try {
-        const outletDocRef = doc(db, 'dashboards', activeOutlet);
-        await setDoc(outletDocRef, {
-          dailyStrategy: updatedDailyStrategy,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {}
-
-      showToast?.(`Data Strategi & Analisa Kontribusi tanggal ${selectedDate} berhasil disimpan!`, 'success');
+      showToast?.(`Data Strategi & Analisa Kontribusi tanggal ${selectedDate} berhasil disubmit & tersinkronisasi!`, 'success');
     } catch (e) {
       console.error(e);
       showToast?.('Gagal menyimpan data strategi. Silakan coba lagi.', 'error');
@@ -795,15 +790,11 @@ export const StrategiMenuModule: React.FC<Props> = ({
     try {
       const nextDaily = { ...(data.dailyStrategy || {}) };
       delete nextDaily[selectedDate];
-      onUpdate({ dailyStrategy: nextDaily }, undefined, true);
-      try {
-        const outletDocRef = doc(db, 'dashboards', activeOutlet);
-        await setDoc(outletDocRef, {
-          dailyStrategy: nextDaily,
-          updatedAt: new Date().toISOString()
-        }, { merge: true });
-      } catch (err) {}
-      showToast?.(`Data strategi tanggal ${selectedDate} berhasil dihapus.`, 'success');
+      onUpdate({ dailyStrategy: nextDaily });
+      setTimeout(() => {
+        window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Strategi Menu' } }));
+      }, 60);
+      showToast?.(`Data strategi tanggal ${selectedDate} berhasil dihapus & disubmit.`, 'success');
     } catch (e) {
       console.error(e);
       showToast?.('Gagal menghapus data strategi', 'error');

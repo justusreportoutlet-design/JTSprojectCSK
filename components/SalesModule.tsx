@@ -1396,7 +1396,10 @@ const SalesModule: React.FC<Props> = ({
           covers: newTotalMTDCovers,
           todayRevenue: 0,
           todayCovers: 0,
-        }, true);
+        }, false);
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Sales & Revenue' } }));
+        }, 60);
 
         try {
           localStorage.removeItem(salesDraftKey);
@@ -1448,7 +1451,10 @@ const SalesModule: React.FC<Props> = ({
           covers: newTotalMTDCovers,
           todayRevenue: 0,
           todayCovers: 0,
-        }, true);
+        }, false);
+        setTimeout(() => {
+          window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Sales & Revenue' } }));
+        }, 60);
 
         try {
           localStorage.removeItem(salesDraftKey);
@@ -1813,7 +1819,10 @@ const SalesModule: React.FC<Props> = ({
       todayDiscDinnerMember: Number(updatedMembershipRevenueDinner) || 0,
       todayDiscLunchBankMega: Number(updatedBankMegaRevenueLunch) || 0,
       todayDiscDinnerBankMega: Number(updatedBankMegaRevenueDinner) || 0,
-    }, true);
+    }, false);
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Sales & Revenue' } }));
+    }, 60);
 
     try {
       localStorage.removeItem(salesDraftKey);

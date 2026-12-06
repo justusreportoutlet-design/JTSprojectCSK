@@ -2221,6 +2221,60 @@ export function subscribeSyncManifest(
   };
 }
 
+export function subscribeOutletDocument(
+  outletId: string,
+  onUpdate: (payload: {
+    outletId: string;
+    data: any;
+    timestampMs: number;
+    lastUpdatedBy: string | null;
+    updatedAtIso: string | null;
+  }) => void
+): () => void {
+  if (!checkQuota() || !outletId) return () => {};
+  const outletRef = doc(db, COLLECTION_NAME, outletId);
+  const unsubscribe = onSnapshot(
+    outletRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      if (!snap.exists() || snap.metadata.hasPendingWrites) return;
+      const raw = snap.data();
+      if (!raw) return;
+      const timestampMs = toTimestampMs(raw.updatedAt);
+      const updatedAtIso = toIsoStringSafe(raw.updatedAt);
+      if (timestampMs > 0) {
+        localManifestBaseline.outletVersions[outletId] = Math.max(
+          localManifestBaseline.outletVersions[outletId] || 0,
+          timestampMs
+        );
+      }
+      const unpacked = unpackOutletDocument(raw);
+      onUpdate({
+        outletId,
+        data: {
+          ...unpacked,
+          isDeleted: Boolean(raw.isDeleted),
+          _googleReview: raw.googleReview || null,
+          _lastUpdated: updatedAtIso || null,
+          _updatedAtMs: timestampMs,
+          lastUpdatedBy: raw.lastUpdatedBy || null
+        },
+        timestampMs,
+        lastUpdatedBy: raw.lastUpdatedBy || null,
+        updatedAtIso
+      });
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LISTEN, `${COLLECTION_NAME}/${outletId}`);
+    }
+  );
+  activeListeners.push(unsubscribe);
+  return () => {
+    unsubscribe();
+    activeListeners = activeListeners.filter(u => u !== unsubscribe);
+  };
+}
+
 let cachedAuthIdToken: string | null = null;
 try {
   onIdTokenChanged(auth, (fbUser) => {

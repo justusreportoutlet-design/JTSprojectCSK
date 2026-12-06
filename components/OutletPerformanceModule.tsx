@@ -178,8 +178,11 @@ const OutletPerformanceModule: React.FC<Props> = ({ data, onUpdate, filters, sho
       return;
     }
     onUpdate('opexBudgetPercentage', val);
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Budget OPEX' } }));
+    }, 60);
     setIsEditingBudget(false);
-    showToast?.(`MTD Budget OPEX berhasil diupdate menjadi ${val}% dari MTD Revenue!`, 'success');
+    showToast?.(`MTD Budget OPEX berhasil disubmit menjadi ${val}% dari MTD Revenue!`, 'success');
   };
 
   const handleSaveBelanjaLimit = () => {
@@ -331,12 +334,15 @@ const OutletPerformanceModule: React.FC<Props> = ({ data, onUpdate, filters, sho
 
     onUpdate('monthlyExpenseCategoryBudgets', newMonthlyMap);
     onUpdate('expenseCategoryBudgets', updated);
+    setTimeout(() => {
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Budget Kategori Expense' } }));
+    }, 60);
 
     localStorage.setItem(`EXPENSE_CATEGORY_BUDGETS_${monthPrefix}`, JSON.stringify(updated));
     localStorage.setItem('EXPENSE_CATEGORY_BUDGETS', JSON.stringify(updated));
 
     setIsEditingCategoryBudgets(false);
-    showToast?.(`Budget Kategori Expense untuk periode ${MONTH_NAMES[selectedMonth]} ${selectedYear} berhasil disimpan!`, 'success');
+    showToast?.(`Budget Kategori Expense untuk periode ${MONTH_NAMES[selectedMonth]} ${selectedYear} berhasil disubmit!`, 'success');
   };
 
   const categoryBudgetList = useMemo(() => {
