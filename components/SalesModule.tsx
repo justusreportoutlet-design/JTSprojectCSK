@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from "react";
+import React, { useState, useEffect, useMemo, useRef } from "react";
 import { SalesData, DailySalesData, LedgerItem, BankingPromoItem } from "../types";
 import ShareActions from "./ShareActions";
 
@@ -554,6 +554,34 @@ const SalesModule: React.FC<Props> = ({
   }, [filters.outlet, filters.startDate]);
 
   const [localBatch, setLocalBatch] = useState(INITIAL_BATCH);
+  const lastLoadedSalesContextRef = useRef<string>('');
+  const pendingSalesSubmitDateRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const handleOutletSaveSucceeded = (e: any) => {
+      const savedOutlet = String(e?.detail?.outlet || '').trim().toUpperCase();
+      const activeOutlet = String(filters.outlet || '').trim().toUpperCase();
+      if (savedOutlet && activeOutlet && savedOutlet !== activeOutlet) return;
+
+      try {
+        localStorage.removeItem(salesDraftKey);
+      } catch {}
+
+      if (pendingSalesSubmitDateRef.current) {
+        const submittedDate = pendingSalesSubmitDateRef.current;
+        pendingSalesSubmitDateRef.current = null;
+        setIsSubmitting(false);
+        setIsEditing(false);
+        setShowSuccess({
+          title: "SUBMIT BERHASIL",
+          message: `Data sales untuk tanggal ${submittedDate} telah berhasil disimpan.`,
+        });
+      }
+    };
+
+    window.addEventListener('appOutletSaveSucceeded', handleOutletSaveSucceeded);
+    return () => window.removeEventListener('appOutletSaveSucceeded', handleOutletSaveSucceeded);
+  }, [filters.outlet, salesDraftKey]);
 
   useEffect(() => {
     setLocalBatch(prev => {
@@ -1002,6 +1030,7 @@ const SalesModule: React.FC<Props> = ({
     field: string,
     value: string | number,
   ) => {
+    pendingSalesSubmitDateRef.current = null;
     const isString = typeof value === "string";
     const num = isString ? Number(value) || 0 : value;
     setLocalBatch((prev) => {
@@ -1191,18 +1220,25 @@ const SalesModule: React.FC<Props> = ({
   };
 
   useEffect(() => {
-    // When date changes or data is updated, load unsaved draft for this outlet+date first if available
-    if (!isSubmitting) {
-      try {
-        const rawDraft = localStorage.getItem(salesDraftKey);
-        if (rawDraft) {
-          const parsedDraft = JSON.parse(rawDraft);
-          if (parsedDraft && typeof parsedDraft === 'object') {
-            setLocalBatch(parsedDraft);
-            return;
-          }
+    // When date/outlet/record actually changes, load unsaved draft for this outlet+date first if available
+    if (isSubmitting) return;
+    const recordSig = JSON.stringify(storedDailyRecord || {});
+    const contextSig = `${salesDraftKey}::${isEditing ? 1 : 0}::${recordSig}`;
+    if (lastLoadedSalesContextRef.current === contextSig) {
+      return;
+    }
+    lastLoadedSalesContextRef.current = contextSig;
+
+    try {
+      const rawDraft = localStorage.getItem(salesDraftKey);
+      if (rawDraft) {
+        const parsedDraft = JSON.parse(rawDraft);
+        if (parsedDraft && typeof parsedDraft === 'object') {
+          setLocalBatch(parsedDraft);
+          return;
         }
-      } catch {}
+      }
+    } catch {}
       // Find latest non-empty names in the current month to make them sticky
       const monthPrefix = filters.startDate.substring(0, 7);
       const configuredNames = data.monthlyDiscountNames?.[monthPrefix] || {};
@@ -1345,7 +1381,6 @@ const SalesModule: React.FC<Props> = ({
             : initialDiscs.totalDiscount,
         promoBankEntries: (storedDailyRecord as any).promoBankEntries || {},
       });
-    }
   }, [
     filters.startDate,
     salesDraftKey,
@@ -1820,13 +1855,10 @@ const SalesModule: React.FC<Props> = ({
       todayDiscLunchBankMega: Number(updatedBankMegaRevenueLunch) || 0,
       todayDiscDinnerBankMega: Number(updatedBankMegaRevenueDinner) || 0,
     }, false);
+    pendingSalesSubmitDateRef.current = filters.startDate;
     setTimeout(() => {
-      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Sales & Revenue' } }));
+      window.dispatchEvent(new CustomEvent('appSubmitSyncFeature', { detail: { featureName: 'Sales & Revenue', targetDate: filters.startDate } }));
     }, 60);
-
-    try {
-      localStorage.removeItem(salesDraftKey);
-    } catch {}
 
     try {
       window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { record: updatedRecord, date: filters.startDate } }));
@@ -1835,11 +1867,6 @@ const SalesModule: React.FC<Props> = ({
 
     setTimeout(() => {
       setIsSubmitting(false);
-      setIsEditing(false);
-      setShowSuccess({
-        title: "SUBMIT BERHASIL",
-        message: `Data sales untuk tanggal ${filters.startDate} telah berhasil disimpan.`,
-      });
     }, 600);
   };
 
@@ -2638,7 +2665,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                     type="number"
                     className="flex-1 bg-transparent text-white font-black outline-none text-3xl tracking-tighter"
                     placeholder="0"
-                    value={localBatch.lunchRevenue}
+                    value={localBatch.lunchRevenue === 0 ? '' : localBatch.lunchRevenue}
                     onChange={(e) =>
                       handleInputChange("lunchRevenue", e.target.value)
                     }
@@ -2655,7 +2682,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                     type="number"
                     className="flex-1 bg-transparent text-white font-black outline-none text-2xl tracking-tighter"
                     placeholder="0"
-                    value={localBatch.lunchCovers}
+                    value={localBatch.lunchCovers === 0 ? '' : localBatch.lunchCovers}
                     onChange={(e) =>
                       handleInputChange("lunchCovers", e.target.value)
                     }
@@ -2688,7 +2715,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                   <input
                     type="number"
                     className="w-full bg-slate-950 p-2 rounded border border-teal-500/30 text-teal-400 text-sm font-black outline-none focus:border-teal-500"
-                    value={localBatch.goFoodLunch}
+                    placeholder="0"
+                    value={localBatch.goFoodLunch === 0 ? '' : localBatch.goFoodLunch}
                     onChange={(e) =>
                       handleInputChange("goFoodLunch", e.target.value)
                     }
@@ -2704,7 +2732,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                   <input
                     type="number"
                     className="w-full bg-slate-950 p-2 rounded border border-cyan-500/30 text-cyan-400 text-sm font-black outline-none focus:border-cyan-500"
-                    value={localBatch.grabFoodLunch}
+                    placeholder="0"
+                    value={localBatch.grabFoodLunch === 0 ? '' : localBatch.grabFoodLunch}
                     onChange={(e) =>
                       handleInputChange("grabFoodLunch", e.target.value)
                     }
@@ -2720,7 +2749,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                   <input
                     type="number"
                     className="w-full bg-slate-950 p-2 rounded border border-slate-700 text-slate-200 text-sm font-black outline-none focus:border-slate-500"
-                    value={localBatch.takeAwayLunch}
+                    placeholder="0"
+                    value={localBatch.takeAwayLunch === 0 ? '' : localBatch.takeAwayLunch}
                     onChange={(e) =>
                       handleInputChange("takeAwayLunch", e.target.value)
                     }
@@ -2849,7 +2879,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                     type="number"
                     className="flex-1 bg-transparent text-emerald-400 font-black outline-none text-2xl tracking-tighter"
                     placeholder="0"
-                    value={localBatch.totalRevenue}
+                    value={localBatch.totalRevenue === 0 ? '' : localBatch.totalRevenue}
                     onChange={(e) =>
                       handleInputChange("totalRevenue", e.target.value)
                     }
@@ -2866,7 +2896,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                     type="number"
                     className="flex-1 bg-transparent text-emerald-400 font-black outline-none text-xl tracking-tighter"
                     placeholder="0"
-                    value={localBatch.totalCovers}
+                    value={localBatch.totalCovers === 0 ? '' : localBatch.totalCovers}
                     onChange={(e) =>
                       handleInputChange("totalCovers", e.target.value)
                     }
@@ -2926,7 +2956,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                       <input
                         type="number"
                         className="w-full bg-slate-950 p-2 rounded-lg border border-slate-700 text-slate-200 text-sm font-black outline-none focus:border-slate-400 transition-colors"
-                        value={localBatch.takeAwayRevenue || 0}
+                        placeholder="0"
+                        value={(localBatch.takeAwayRevenue || 0) === 0 ? '' : localBatch.takeAwayRevenue}
                         onChange={(e) =>
                           handleInputChange("takeAwayRevenue", e.target.value)
                         }
@@ -2942,7 +2973,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                       <input
                         type="number"
                         className="w-full bg-slate-950 p-2 rounded-lg border border-teal-500/30 text-teal-400 text-sm font-black outline-none focus:border-teal-400 transition-colors"
-                        value={localBatch.goFoodRevenue || 0}
+                        placeholder="0"
+                        value={(localBatch.goFoodRevenue || 0) === 0 ? '' : localBatch.goFoodRevenue}
                         onChange={(e) =>
                           handleInputChange("goFoodRevenue", e.target.value)
                         }
@@ -2958,7 +2990,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                       <input
                         type="number"
                         className="w-full bg-slate-950 p-2 rounded-lg border border-cyan-500/30 text-cyan-400 text-sm font-black outline-none focus:border-cyan-400 transition-colors"
-                        value={localBatch.grabFoodRevenue || 0}
+                        placeholder="0"
+                        value={(localBatch.grabFoodRevenue || 0) === 0 ? '' : localBatch.grabFoodRevenue}
                         onChange={(e) =>
                           handleInputChange("grabFoodRevenue", e.target.value)
                         }
@@ -2984,7 +3017,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                         <input
                           type="number"
                           className="w-full bg-transparent text-white text-sm font-black outline-none"
-                          value={localBatch.pettyCash}
+                          placeholder="0"
+                          value={localBatch.pettyCash === 0 ? '' : localBatch.pettyCash}
                           onChange={(e) =>
                             handleInputChange("pettyCash", e.target.value)
                           }
@@ -3002,7 +3036,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                         <input
                           type="number"
                           className="w-full bg-transparent text-emerald-400 text-sm font-black outline-none"
-                          value={localBatch.setorTunai}
+                          placeholder="0"
+                          value={localBatch.setorTunai === 0 ? '' : localBatch.setorTunai}
                           onChange={(e) =>
                             handleInputChange("setorTunai", e.target.value)
                           }
@@ -3122,7 +3157,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             <input
                               type="number"
                               className="w-full bg-slate-950 pl-7 p-2 rounded-lg border border-white/5 text-indigo-400 text-sm font-black outline-none focus:border-indigo-500/50"
-                              value={localBatch.discManagementRevenue}
+                              placeholder="0"
+                              value={localBatch.discManagementRevenue === 0 ? '' : localBatch.discManagementRevenue}
                               onChange={(e) =>
                                 handleInputChange(
                                   "discManagementRevenue",
@@ -3177,7 +3213,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                           <input
                             type="number"
                             className="w-full bg-slate-950 pl-7 p-2 rounded-lg border border-white/5 text-white text-base font-black outline-none focus:border-rose-500/50 shadow-inner"
-                            value={localBatch.discLunchPakYudi}
+                            placeholder="0"
+                            value={localBatch.discLunchPakYudi === 0 ? '' : localBatch.discLunchPakYudi}
                             onChange={(e) =>
                               handleInputChange(
                                 "discLunchPakYudi",
@@ -3198,7 +3235,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                           <input
                             type="number"
                             className="w-full bg-slate-950 pl-7 p-2 rounded-lg border border-white/5 text-white text-base font-black outline-none focus:border-rose-500/50 shadow-inner"
-                            value={localBatch.discDinnerPakYudi}
+                            placeholder="0"
+                            value={localBatch.discDinnerPakYudi === 0 ? '' : localBatch.discDinnerPakYudi}
                             onChange={(e) =>
                               handleInputChange(
                                 "discDinnerPakYudi",
@@ -3252,7 +3290,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             const closingCalculated = Number((localBatch as any)[item.closingKey] ?? (lunchVal + dinnerVal)) || 0;
 
                             return (
-                              <div key={item.label} className="bg-slate-950/60 p-3 rounded-xl border border-white/5 space-y-2 hover:border-indigo-500/30 transition-all">
+                              <div key={item.nameKey} className="bg-slate-950/60 p-3 rounded-xl border border-white/5 space-y-2 hover:border-indigo-500/30 transition-all">
                                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-2">
                                   <div className="flex items-center gap-2 flex-1 min-w-[140px]">
                                     <i className="fas fa-user-tie text-indigo-400 text-xs"></i>
@@ -3369,7 +3407,7 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             const closingCalculated = Number((localBatch as any)[item.closingKey] ?? (lunchVal + dinnerVal)) || 0;
 
                             return (
-                              <div key={item.label} className="bg-slate-950/60 p-3 rounded-xl border border-white/5 space-y-2 hover:border-rose-500/30 transition-all">
+                              <div key={item.nameKey} className="bg-slate-950/60 p-3 rounded-xl border border-white/5 space-y-2 hover:border-rose-500/30 transition-all">
                                 <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/5 pb-2">
                                   <div className="flex items-center gap-2 flex-1 min-w-[140px]">
                                     <i className="fas fa-tag text-rose-400 text-xs"></i>
@@ -3513,7 +3551,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             <input
                               type="number"
                               className="w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-white text-xs font-black outline-none focus:border-indigo-500"
-                              value={localBatch.membershipCoverLunch || 0}
+                              placeholder="0"
+                              value={(localBatch.membershipCoverLunch || 0) === 0 ? '' : localBatch.membershipCoverLunch}
                               onChange={(e) => handleInputChange("membershipCoverLunch", e.target.value)}
                             />
                           </div>
@@ -3522,7 +3561,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             <input
                               type="number"
                               className="w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-white text-xs font-black outline-none focus:border-indigo-500"
-                              value={localBatch.membershipCover || 0}
+                              placeholder="0"
+                              value={(localBatch.membershipCover || 0) === 0 ? '' : localBatch.membershipCover}
                               onChange={(e) => handleInputChange("membershipCover", e.target.value)}
                             />
                           </div>
@@ -3548,7 +3588,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             <input
                               type="number"
                               className="w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-emerald-400 text-xs font-black outline-none focus:border-indigo-500"
-                              value={localBatch.membershipRevenueLunch || 0}
+                              placeholder="0"
+                              value={(localBatch.membershipRevenueLunch || 0) === 0 ? '' : localBatch.membershipRevenueLunch}
                               onChange={(e) => handleInputChange("membershipRevenueLunch", e.target.value)}
                             />
                           </div>
@@ -3557,7 +3598,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                             <input
                               type="number"
                               className="w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-emerald-400 text-xs font-black outline-none focus:border-indigo-500"
-                              value={localBatch.membershipRevenue || 0}
+                              placeholder="0"
+                              value={(localBatch.membershipRevenue || 0) === 0 ? '' : localBatch.membershipRevenue}
                               onChange={(e) => handleInputChange("membershipRevenue", e.target.value)}
                             />
                           </div>
@@ -3648,7 +3690,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                                   <input
                                     type="number"
                                     className={`w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-white text-xs font-black outline-none ${c.focus}`}
-                                    value={vals.coverLunch}
+                                    placeholder="0"
+                                    value={vals.coverLunch === 0 ? '' : vals.coverLunch}
                                     onChange={(e) => handlePromoInputChange(promo.id, 'coverLunch', e.target.value)}
                                   />
                                 </div>
@@ -3657,7 +3700,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                                   <input
                                     type="number"
                                     className={`w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-white text-xs font-black outline-none ${c.focus}`}
-                                    value={vals.coverClosing}
+                                    placeholder="0"
+                                    value={vals.coverClosing === 0 ? '' : vals.coverClosing}
                                     onChange={(e) => handlePromoInputChange(promo.id, 'coverClosing', e.target.value)}
                                   />
                                 </div>
@@ -3683,7 +3727,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                                   <input
                                     type="number"
                                     className={`w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-emerald-400 text-xs font-black outline-none ${c.focus}`}
-                                    value={vals.revLunch}
+                                    placeholder="0"
+                                    value={vals.revLunch === 0 ? '' : vals.revLunch}
                                     onChange={(e) => handlePromoInputChange(promo.id, 'revLunch', e.target.value)}
                                   />
                                 </div>
@@ -3692,7 +3737,8 @@ ${extraDiscCustomerSat > 0 ? `1. *Customer Satisfaction* : Rp. ${formatIDR(extra
                                   <input
                                     type="number"
                                     className={`w-full bg-slate-950 p-1.5 rounded-lg border border-white/10 text-emerald-400 text-xs font-black outline-none ${c.focus}`}
-                                    value={vals.revClosing}
+                                    placeholder="0"
+                                    value={vals.revClosing === 0 ? '' : vals.revClosing}
                                     onChange={(e) => handlePromoInputChange(promo.id, 'revClosing', e.target.value)}
                                   />
                                 </div>

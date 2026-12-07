@@ -204,6 +204,43 @@ const getFormDraftStorageKey = (outletId: string, namaForm: string): string => {
   return `BARN_FORM_DRAFT_${cleanOutlet}_${cleanForm}`;
 };
 
+const EMPTY_CUSTOMER_SAT_MAP: Record<string, any> = {};
+
+const getFailedSubmitMarkersKey = (outletId: string): string => {
+  const cleanOutlet = (outletId || 'OUTLET').trim();
+  return `BARN_FAILED_SUBMIT_MARKERS_${cleanOutlet}`;
+};
+
+interface FailedSubmitMarker {
+  namaForm: string;
+  date: string;
+  updatedAt: number;
+}
+
+const readFailedSubmitMarkers = (outletId?: string): Record<string, FailedSubmitMarker> => {
+  if (!outletId || typeof window === 'undefined') return {};
+  try {
+    const raw = safeStorage.getItem(getFailedSubmitMarkersKey(outletId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+};
+
+const writeFailedSubmitMarkers = (outletId: string, markers: Record<string, FailedSubmitMarker>): void => {
+  if (!outletId || typeof window === 'undefined') return;
+  const key = getFailedSubmitMarkersKey(outletId);
+  try {
+    if (!markers || Object.keys(markers).length === 0) {
+      safeStorage.removeItem(key);
+    } else {
+      safeStorage.setItem(key, JSON.stringify(markers));
+    }
+  } catch {}
+};
+
 interface UniversalDraftFieldItem {
   key: string;
   tag: string;
@@ -222,6 +259,7 @@ interface UniversalFormDateDraft {
   domFields: UniversalDraftFieldItem[];
   globalPatch?: Record<string, any>;
   monthlyPatch?: Record<string, any>;
+  submitFailed?: boolean;
 }
 
 interface UniversalFormDraftPayload {
@@ -231,6 +269,7 @@ interface UniversalFormDraftPayload {
   domFields: UniversalDraftFieldItem[];
   globalPatch?: Record<string, any>;
   monthlyPatch?: Record<string, any>;
+  submitFailed?: boolean;
   entriesByDate?: Record<string, UniversalFormDateDraft>;
 }
 
@@ -244,6 +283,7 @@ interface OutletFormDraftEntry {
   globalPatch?: Record<string, any>;
   monthlyPatch?: Record<string, any>;
   hasStatePatch: boolean;
+  submitFailed?: boolean;
   source: 'universal' | 'sales_local';
 }
 
@@ -275,7 +315,7 @@ const hasMeaningfulDomFields = (fields?: UniversalDraftFieldItem[]): boolean => 
   return fields.some(f => {
     if (!f || f.type === 'date') return false;
     if (f.type === 'checkbox' || f.type === 'radio') return Boolean(f.checked);
-    return typeof f.value === 'string' && f.value.trim().length > 0;
+    return typeof f.value === 'string' && f.value.trim().length > 0 && f.value.trim() !== '0';
   });
 };
 
@@ -293,13 +333,15 @@ const getFormDraftEntriesMap = (
       const hasDom = hasMeaningfulDomFields(entry.domFields);
       const hasG = Boolean(entry.globalPatch && isNonEmptyValue(entry.globalPatch));
       const hasM = Boolean(entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch));
-      if (hasDom || hasG || hasM) {
+      const isFailed = Boolean(entry.submitFailed);
+      if (hasDom || hasG || hasM || isFailed) {
         result[validDate] = {
           date: validDate,
           updatedAt: entry.updatedAt || payload.updatedAt || Date.now(),
           domFields: Array.isArray(entry.domFields) ? entry.domFields : [],
           ...(hasG ? { globalPatch: entry.globalPatch } : {}),
-          ...(hasM ? { monthlyPatch: entry.monthlyPatch } : {})
+          ...(hasM ? { monthlyPatch: entry.monthlyPatch } : {}),
+          ...(isFailed ? { submitFailed: true } : {})
         };
       }
     });
@@ -309,7 +351,8 @@ const getFormDraftEntriesMap = (
     const hasDom = hasMeaningfulDomFields(payload.domFields);
     const hasG = Boolean(payload.globalPatch && isNonEmptyValue(payload.globalPatch));
     const hasM = Boolean(payload.monthlyPatch && isNonEmptyValue(payload.monthlyPatch));
-    if (hasDom || hasG || hasM) {
+    const isFailed = Boolean(payload.submitFailed);
+    if (hasDom || hasG || hasM || isFailed) {
       const detectedDates = [
         ...extractDateKeysFromPatch(payload.globalPatch),
         ...extractDateKeysFromPatch(payload.monthlyPatch)
@@ -323,7 +366,8 @@ const getFormDraftEntriesMap = (
         updatedAt: payload.updatedAt || Date.now(),
         domFields: Array.isArray(payload.domFields) ? payload.domFields : [],
         ...(hasG ? { globalPatch: payload.globalPatch } : {}),
-        ...(hasM ? { monthlyPatch: payload.monthlyPatch } : {})
+        ...(hasM ? { monthlyPatch: payload.monthlyPatch } : {}),
+        ...(isFailed ? { submitFailed: true } : {})
       };
     }
   }
@@ -331,11 +375,17 @@ const getFormDraftEntriesMap = (
   return result;
 };
 
-const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string = toLocalDateStr(new Date())): OutletFormDraftEntry[] => {
+const collectOutletFormDraftEntries = (
+  outletId?: string,
+  fallbackDate: string = toLocalDateStr(new Date()),
+  failedOnly: boolean = true
+): OutletFormDraftEntry[] => {
   if (!outletId || typeof window === 'undefined') return [];
   const entries: OutletFormDraftEntry[] = [];
-  const prefix = `BARN_FORM_DRAFT_${outletId.trim()}_`;
-  const salesPrefix = `BARN_SALES_FORM_DRAFT_${outletId.trim()}_`;
+  const cleanOutlet = outletId.trim();
+  const prefix = `BARN_FORM_DRAFT_${cleanOutlet}_`;
+  const salesPrefix = `BARN_SALES_FORM_DRAFT_${cleanOutlet}_`;
+  const failedMarkers = readFailedSubmitMarkers(cleanOutlet);
   const seenFormDate = new Set<string>();
 
   try {
@@ -351,14 +401,16 @@ const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string =
           const parsed: UniversalFormDraftPayload = JSON.parse(raw);
           const dateMap = getFormDraftEntriesMap(parsed, fallbackDate);
           Object.values(dateMap).forEach(entry => {
+            const sig = `${namaForm}::${entry.date}`;
+            const isFailed = Boolean(entry.submitFailed || failedMarkers[sig]);
+            if (failedOnly && !isFailed) return;
             const hasStatePatch = Boolean(
               (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) ||
               (entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch))
             );
-            const sig = `${namaForm}::${entry.date}`;
             seenFormDate.add(sig);
             entries.push({
-              outletId: outletId.trim(),
+              outletId: cleanOutlet,
               namaForm,
               formLabel: FORM_DISPLAY_NAMES[namaForm] || namaForm,
               date: entry.date,
@@ -367,6 +419,7 @@ const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string =
               globalPatch: entry.globalPatch,
               monthlyPatch: entry.monthlyPatch,
               hasStatePatch,
+              submitFailed: isFailed,
               source: 'universal'
             });
           });
@@ -378,6 +431,8 @@ const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string =
         if (!DATE_KEY_PATTERN.test(dateStr)) continue;
         const sig = `${ModuleType.SALES}::${dateStr}`;
         if (seenFormDate.has(sig)) continue;
+        const isFailed = Boolean(failedMarkers[sig]);
+        if (failedOnly && !isFailed) continue;
         const raw = safeStorage.getItem(key);
         if (!raw) continue;
         try {
@@ -385,13 +440,14 @@ const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string =
           if (parsed && isNonEmptyValue(parsed)) {
             seenFormDate.add(sig);
             entries.push({
-              outletId: outletId.trim(),
+              outletId: cleanOutlet,
               namaForm: ModuleType.SALES,
               formLabel: FORM_DISPLAY_NAMES[ModuleType.SALES] || 'Sales & Revenue',
               date: dateStr,
-              updatedAt: parsed.updatedAt || Date.now(),
+              updatedAt: parsed.updatedAt || failedMarkers[sig]?.updatedAt || Date.now(),
               domFields: [],
               hasStatePatch: false,
+              submitFailed: isFailed,
               source: 'sales_local'
             });
           }
@@ -400,6 +456,23 @@ const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string =
         }
       }
     }
+
+    // Include any failed submit markers whose form had no separate BARN_FORM_DRAFT payload yet
+    Object.entries(failedMarkers).forEach(([sig, marker]) => {
+      if (seenFormDate.has(sig) || !marker) return;
+      seenFormDate.add(sig);
+      entries.push({
+        outletId: cleanOutlet,
+        namaForm: marker.namaForm,
+        formLabel: FORM_DISPLAY_NAMES[marker.namaForm] || marker.namaForm,
+        date: marker.date,
+        updatedAt: marker.updatedAt || Date.now(),
+        domFields: [],
+        hasStatePatch: false,
+        submitFailed: true,
+        source: marker.namaForm === ModuleType.SALES ? 'sales_local' : 'universal'
+      });
+    });
   } catch {
     // Ignore storage enumeration failure
   }
@@ -633,6 +706,8 @@ const App: React.FC = () => {
   const [submitFailedPopup, setSubmitFailedPopup] = useState<{
     featureName: string;
     reason: 'quota' | 'offline' | 'error';
+    targetForm?: string | null;
+    targetDate?: string | null;
   } | null>(null);
 
   const isViewOnlyOrReportModule =
@@ -701,6 +776,7 @@ const App: React.FC = () => {
   const pendingFormDraftPromptRef = useRef(pendingFormDraftPrompt);
   const filtersStartDateRef = useRef<string>(toLocalDateStr(new Date()));
   const activeDomDateRef = useRef<string | null>(null);
+  const draftCaptureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   useEffect(() => {
     selectedOutletRef.current = user.selectedOutlet;
     userEmailRef.current = (user.email || '').trim().toLowerCase();
@@ -807,7 +883,6 @@ const App: React.FC = () => {
     safeStorage.setItem('BARN_FILTERS', JSON.stringify(filters));
     filtersStartDateRef.current = filters.startDate;
     activeDomDateRef.current = filters.startDate;
-    setDraftRevision(v => v + 1);
   }, [filters]);
 
   useEffect(() => {
@@ -1547,7 +1622,8 @@ const App: React.FC = () => {
           return JSON.stringify(merged) !== JSON.stringify(prev) ? merged : prev;
         });
       }
-      if (preferDraft) {
+      const failedEntries = collectOutletFormDraftEntries(outletKey, filtersStartDateRef.current, true);
+      if (failedEntries.length > 0) {
         setHasPendingSubmit(true);
       }
     } catch {
@@ -1555,61 +1631,11 @@ const App: React.FC = () => {
     }
   }, [isViewOnlyOrReportModule, user.isLoggedIn, user.selectedOutlet]);
 
-  // Universal Form Draft Prompt ("Lanjutkan / Buang") when opening any input form or switching to a date with saved draft
+  // Draft popup MUST ONLY appear after Submit fails to save to the server (never on form open or date switch).
   useEffect(() => {
-    if (!user.isLoggedIn || !user.selectedOutlet || !activeFormName || !isHydrated.current) {
-      promptedFormVisitKeyRef.current = null;
-      setPendingFormDraftPrompt(null);
-      return;
-    }
-
-    const outletId = user.selectedOutlet;
-    const currentActiveDate = activeDomDateRef.current || filters.startDate || toLocalDateStr(new Date());
-    const visitKey = `${outletId}::${activeFormName}`;
-    const isInitialFormOpen = promptedFormVisitKeyRef.current !== visitKey;
-    const dateVisitKey = `${outletId}::${activeFormName}::${currentActiveDate}`;
-
-    const allFormEntries = collectOutletFormDraftEntries(outletId, currentActiveDate).filter(
-      entry => entry.namaForm === activeFormName
-    );
-
-    if (allFormEntries.length === 0) {
-      if (isInitialFormOpen) {
-        promptedFormVisitKeyRef.current = visitKey;
-      }
-      setPendingFormDraftPrompt(null);
-      return;
-    }
-
-    const hasMatchingCurrentDate = allFormEntries.some(e => e.date === currentActiveDate);
-    if (!isInitialFormOpen && (!hasMatchingCurrentDate || promptedFormVisitKeyRef.current === dateVisitKey)) {
-      return;
-    }
-
-    promptedFormVisitKeyRef.current = hasMatchingCurrentDate ? dateVisitKey : visitKey;
-
-    let parsedPayload: UniversalFormDraftPayload = {
-      outletId,
-      namaForm: activeFormName,
-      updatedAt: allFormEntries[0]?.updatedAt || Date.now(),
-      domFields: allFormEntries[0]?.domFields || []
-    };
-    try {
-      const raw = safeStorage.getItem(getFormDraftStorageKey(outletId, activeFormName));
-      if (raw) {
-        parsedPayload = JSON.parse(raw);
-      }
-    } catch {}
-
-    setPendingFormDraftPrompt({
-      outletId,
-      namaForm: activeFormName,
-      formLabel: FORM_DISPLAY_NAMES[activeFormName] || activeFormName,
-      activeDate: currentActiveDate,
-      entries: allFormEntries,
-      draft: parsedPayload
-    });
-  }, [user.isLoggedIn, user.selectedOutlet, activeFormName, isRefreshing, filters.startDate]);
+    promptedFormVisitKeyRef.current = null;
+    setPendingFormDraftPrompt(null);
+  }, [user.isLoggedIn, user.selectedOutlet, activeFormName]);
 
   const resolveActiveContainerDate = useCallback((namaForm?: string | null): string => {
     const container = namaForm === 'LOGISTICS_MODAL' ? logisticsModalContainerRef.current : formContainerRef.current;
@@ -1628,10 +1654,12 @@ const App: React.FC = () => {
   const saveUniversalFormDraftNow = useCallback((
     extraGlobalPatch?: Record<string, any>,
     extraMonthlyPatch?: Record<string, any>,
-    explicitDate?: string
+    explicitDate?: string,
+    markSubmitFailed?: boolean,
+    explicitFormName?: string | null
   ) => {
     const outletId = selectedOutletRef.current;
-    const namaForm = activeFormNameRef.current;
+    const namaForm = explicitFormName || activeFormNameRef.current;
     if (!outletId || !namaForm || !isHydrated.current) return;
     if (isRestoringFormDraftRef.current || pendingFormDraftPromptRef.current) return;
 
@@ -1640,7 +1668,7 @@ const App: React.FC = () => {
     const hasDomValues = hasMeaningfulDomFields(domFields);
     const hasG = Boolean(extraGlobalPatch && isNonEmptyValue(extraGlobalPatch));
     const hasM = Boolean(extraMonthlyPatch && isNonEmptyValue(extraMonthlyPatch));
-    if (!hasDomValues && !hasG && !hasM) return;
+    if (!hasDomValues && !hasG && !hasM && !markSubmitFailed) return;
 
     const key = getFormDraftStorageKey(outletId, namaForm);
     const fallbackDate = explicitDate || resolveActiveContainerDate(namaForm);
@@ -1674,15 +1702,29 @@ const App: React.FC = () => {
       const mergedM = hasM
         ? mergeDraftIntoCloud(prevDateEntry.monthlyPatch || {}, extraMonthlyPatch, true)
         : prevDateEntry.monthlyPatch;
+      const isFailed = Boolean(markSubmitFailed || prevDateEntry.submitFailed);
 
       nextEntries[dateKey] = {
         date: dateKey,
         updatedAt: nowTs,
         domFields: dateKey === fallbackDate && domFields.length > 0 ? domFields : (prevDateEntry.domFields || []),
         ...(mergedG && isNonEmptyValue(mergedG) ? { globalPatch: mergedG } : {}),
-        ...(mergedM && isNonEmptyValue(mergedM) ? { monthlyPatch: mergedM } : {})
+        ...(mergedM && isNonEmptyValue(mergedM) ? { monthlyPatch: mergedM } : {}),
+        ...(isFailed ? { submitFailed: true } : {})
       };
     });
+
+    if (markSubmitFailed) {
+      const markers = readFailedSubmitMarkers(outletId);
+      targetDates.forEach(dKey => {
+        markers[`${namaForm}::${dKey}`] = {
+          namaForm,
+          date: dKey,
+          updatedAt: nowTs
+        };
+      });
+      writeFailedSubmitMarkers(outletId, markers);
+    }
 
     const nextGlobalPatch = hasG
       ? mergeDraftIntoCloud(prevDraft.globalPatch || {}, extraGlobalPatch, true)
@@ -1703,7 +1745,9 @@ const App: React.FC = () => {
 
     try {
       safeStorage.setItem(key, JSON.stringify(payload));
-      setDraftRevision(v => v + 1);
+      if (markSubmitFailed) {
+        setDraftRevision(v => v + 1);
+      }
     } catch {
       // Ignore storage quota errors
     }
@@ -1718,12 +1762,18 @@ const App: React.FC = () => {
       if (DATE_KEY_PATTERN.test(targetEl.value)) {
         activeDomDateRef.current = targetEl.value;
       }
-      setDraftRevision(v => v + 1);
       return;
     }
 
-    saveUniversalFormDraftNow();
-    setHasPendingSubmit(true);
+    // Debounce silent localStorage backup with ZERO React setState calls while typing
+    // so input columns never lag, jump layout, or show draft UI before Submit.
+    if (draftCaptureTimeoutRef.current) {
+      clearTimeout(draftCaptureTimeoutRef.current);
+    }
+    draftCaptureTimeoutRef.current = setTimeout(() => {
+      draftCaptureTimeoutRef.current = null;
+      saveUniversalFormDraftNow();
+    }, 350);
   }, [saveUniversalFormDraftNow]);
 
   const clearSubmittedFormDraft = useCallback((
@@ -1737,6 +1787,7 @@ const App: React.FC = () => {
 
     const key = getFormDraftStorageKey(outletId, formTarget);
     const activeDate = targetDate || resolveActiveContainerDate(formTarget);
+    const markers = readFailedSubmitMarkers(outletId);
 
     try {
       const raw = safeStorage.getItem(key);
@@ -1745,6 +1796,7 @@ const App: React.FC = () => {
         const dateMap = getFormDraftEntriesMap(parsed, activeDate);
         if (targetDate) {
           delete dateMap[targetDate];
+          delete markers[`${formTarget}::${targetDate}`];
         } else {
           // Remove the active date and any date whose data was synced via state patch;
           // preserve other dates that still only have unflushed DOM inputs so they never get lost silently!
@@ -1755,6 +1807,7 @@ const App: React.FC = () => {
             );
             if (dKey === activeDate || hasStatePatch) {
               delete dateMap[dKey];
+              delete markers[`${formTarget}::${dKey}`];
             }
           });
         }
@@ -1780,12 +1833,17 @@ const App: React.FC = () => {
             entriesByDate: dateMap
           }));
         }
+      } else {
+        delete markers[`${formTarget}::${activeDate}`];
       }
+      writeFailedSubmitMarkers(outletId, markers);
       if (formTarget === ModuleType.SALES) {
         safeStorage.removeItem(`BARN_SALES_FORM_DRAFT_${outletId}_${activeDate}`);
       }
     } catch {
       safeStorage.removeItem(key);
+      delete markers[`${formTarget}::${activeDate}`];
+      writeFailedSubmitMarkers(outletId, markers);
     }
     setDraftRevision(v => v + 1);
   }, [resolveActiveContainerDate]);
@@ -1960,9 +2018,27 @@ const App: React.FC = () => {
     const { outletId, namaForm, date, formLabel } = entry;
     clearSubmittedFormDraft(outletId, namaForm, date);
 
-    const remainingForForm = collectOutletFormDraftEntries(outletId, filtersStartDateRef.current).filter(
-      e => e.namaForm === namaForm
-    );
+    const remainingAll = collectOutletFormDraftEntries(outletId, filtersStartDateRef.current, true);
+    const remainingForForm = remainingAll.filter(e => e.namaForm === namaForm);
+    if (remainingAll.length === 0) {
+      try {
+        const emailKey = userEmailRef.current;
+        if (emailKey) {
+          safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletId}`);
+          safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletId}`);
+          safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletId}`, 'false');
+        }
+        const outletDraftRaw = safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletId}`);
+        if (outletDraftRaw) {
+          const parsed = JSON.parse(outletDraftRaw);
+          if (parsed && typeof parsed === 'object') {
+            safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletId}`, JSON.stringify({ ...parsed, isPendingSync: false }));
+          }
+        }
+      } catch {}
+      setHasPendingSubmit(false);
+    }
+
     if (pendingFormDraftPromptRef.current && pendingFormDraftPromptRef.current.namaForm === namaForm) {
       if (remainingForForm.length === 0) {
         setPendingFormDraftPrompt(null);
@@ -1970,8 +2046,78 @@ const App: React.FC = () => {
         setPendingFormDraftPrompt(prev => (prev ? { ...prev, entries: remainingForForm } : null));
       }
     }
-    showToast(`Draft ${formLabel} tanggal ${formatIndoShortDate(date)} dibuang.`, 'info');
+    setSubmitFailedPopup(null);
+    isRestoringFormDraftRef.current = false;
+    showToast(`Draft ${formLabel} tanggal ${formatIndoShortDate(date)} dihapus. Anda tetap bisa mengisi data di kolom input.`, 'info');
   }, [clearSubmittedFormDraft, showToast]);
+
+  const handleDeleteFailedSubmitDraft = useCallback(() => {
+    const popupInfo = submitFailedPopup;
+    const outletId = selectedOutletRef.current;
+    const targetForm = popupInfo?.targetForm || activeFormNameRef.current;
+    const targetDate = popupInfo?.targetDate || null;
+
+    // Close popup immediately so input columns are never blocked
+    setSubmitFailedPopup(null);
+    setPendingFormDraftPrompt(null);
+    isRestoringFormDraftRef.current = false;
+    if (draftCaptureTimeoutRef.current) {
+      clearTimeout(draftCaptureTimeoutRef.current);
+      draftCaptureTimeoutRef.current = null;
+    }
+
+    if (outletId) {
+      if (targetForm) {
+        if (targetDate) {
+          clearSubmittedFormDraft(outletId, targetForm, targetDate);
+        } else {
+          safeStorage.removeItem(getFormDraftStorageKey(outletId, targetForm));
+          const markers = readFailedSubmitMarkers(outletId);
+          Object.keys(markers).forEach(sig => {
+            if (sig.startsWith(`${targetForm}::`)) delete markers[sig];
+          });
+          writeFailedSubmitMarkers(outletId, markers);
+          if (targetForm === ModuleType.SALES) {
+            try {
+              const salesPrefix = `BARN_SALES_FORM_DRAFT_${outletId}_`;
+              for (let i = localStorage.length - 1; i >= 0; i--) {
+                const k = localStorage.key(i);
+                if (k && k.startsWith(salesPrefix)) {
+                  localStorage.removeItem(k);
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+
+      const remaining = collectOutletFormDraftEntries(outletId, filtersStartDateRef.current, true);
+      if (remaining.length === 0) {
+        try {
+          const emailKey = userEmailRef.current;
+          if (emailKey) {
+            safeStorage.removeItem(`PENDING_SYNC_GLOBAL_${emailKey}_${outletId}`);
+            safeStorage.removeItem(`PENDING_SYNC_OUTLET_${emailKey}_${outletId}`);
+            safeStorage.setItem(`HAS_PENDING_SYNC_${emailKey}_${outletId}`, 'false');
+          }
+          const outletDraftRaw = safeStorage.getItem(`BARN_OUTLET_DRAFT_${outletId}`);
+          if (outletDraftRaw) {
+            const parsed = JSON.parse(outletDraftRaw);
+            if (parsed && typeof parsed === 'object') {
+              safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletId}`, JSON.stringify({ ...parsed, isPendingSync: false }));
+            }
+          }
+        } catch {}
+        userEditedKeysRef.current.clear();
+        pendingSubmitFeatureRef.current = null;
+        flushPendingSyncRef.current = null;
+        setHasPendingSubmit(false);
+      }
+    }
+
+    setDraftRevision(v => v + 1);
+    showToast('Draft dihapus. Kolom penginputan siap untuk diisi ulang.', 'info');
+  }, [submitFailedPopup, clearSubmittedFormDraft, showToast]);
 
   const handleDiscardFormDraft = useCallback(() => {
     const promptData = pendingFormDraftPromptRef.current;
@@ -2030,7 +2176,8 @@ const App: React.FC = () => {
 
   const outletDraftEntries = useMemo(() => {
     if (!user.isLoggedIn || !user.selectedOutlet || isPublicView) return [];
-    return collectOutletFormDraftEntries(user.selectedOutlet, filters.startDate);
+    // Draft UI ONLY shows drafts that failed to save after Submit (never while typing)
+    return collectOutletFormDraftEntries(user.selectedOutlet, filters.startDate, true);
   }, [user.isLoggedIn, user.selectedOutlet, isPublicView, filters.startDate, draftRevision]);
 
   const handleSubmitDraftEntry = useCallback(async (entry: OutletFormDraftEntry) => {
@@ -2563,7 +2710,7 @@ const App: React.FC = () => {
           }
         }
       }
-      const pendingDateDrafts = collectOutletFormDraftEntries(user.selectedOutlet, filtersStartDateRef.current);
+      const pendingDateDrafts = collectOutletFormDraftEntries(user.selectedOutlet, filtersStartDateRef.current, false);
       pendingDateDrafts.forEach(entry => {
         if (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) {
           effectiveGlobalData = mergeDraftIntoCloud(effectiveGlobalData, entry.globalPatch, true);
@@ -2617,7 +2764,9 @@ const App: React.FC = () => {
     }
     
     const triggerSubmitFailedModal = (featureLabel: string) => {
-      saveUniversalFormDraftNow();
+      const targetForm = activeFormNameRef.current;
+      const targetDate = resolveActiveContainerDate(targetForm);
+      saveUniversalFormDraftNow(undefined, undefined, targetDate, true, targetForm);
       const rawReason = getLastFirestoreWriteErrorReason();
       const quotaHit = isQuotaExceeded() || rawReason === 'quota';
       if (quotaHit) {
@@ -2628,9 +2777,12 @@ const App: React.FC = () => {
         : rawReason === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false)
         ? 'offline'
         : 'error';
+      setHasPendingSubmit(true);
       setSubmitFailedPopup({
         featureName: featureLabel,
-        reason: resolvedReason
+        reason: resolvedReason,
+        targetForm,
+        targetDate
       });
     };
 
@@ -2737,16 +2889,21 @@ const App: React.FC = () => {
       triggerSubmitFailedModal(submitFeature || FORM_DISPLAY_NAMES[activeFormNameRef.current || ''] || 'Data Outlet');
     }
     return ok;
-  }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes, clearSubmittedFormDraft, saveUniversalFormDraftNow]);
+  }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes, clearSubmittedFormDraft, saveUniversalFormDraftNow, resolveActiveContainerDate]);
 
   // Manual Submit & onSnapshot Sync trigger from any outlet feature (ONLY writes 1x on Submit)
   useEffect(() => {
     const handleSubmitSyncFeature = async (e: any) => {
       const featureName = e?.detail?.featureName || 'Fitur';
-      const targetDate = e?.detail?.targetDate || null;
       const targetForm = e?.detail?.targetForm || activeFormNameRef.current;
+      const targetDate = e?.detail?.targetDate || resolveActiveContainerDate(targetForm);
       const clearAllStateDrafts = Boolean(e?.detail?.clearAllStateDrafts);
       pendingSubmitFeatureRef.current = featureName;
+      if (draftCaptureTimeoutRef.current) {
+        clearTimeout(draftCaptureTimeoutRef.current);
+        draftCaptureTimeoutRef.current = null;
+      }
+      saveUniversalFormDraftNow(undefined, undefined, targetDate || undefined, false, targetForm);
       // Allow pending React setState updates from child onUpdate(...) to flush into flushPendingSyncRef
       await new Promise(resolve => setTimeout(resolve, 60));
 
@@ -2762,9 +2919,9 @@ const App: React.FC = () => {
       if (ok) {
         setSubmitFailedPopup(null);
         if (clearAllStateDrafts && selectedOutletRef.current) {
-          const allEntries = collectOutletFormDraftEntries(selectedOutletRef.current, filtersStartDateRef.current);
+          const allEntries = collectOutletFormDraftEntries(selectedOutletRef.current, filtersStartDateRef.current, false);
           allEntries.forEach(entry => {
-            if (entry.hasStatePatch) {
+            if (entry.hasStatePatch || entry.submitFailed) {
               clearSubmittedFormDraft(selectedOutletRef.current, entry.namaForm, entry.date);
             }
           });
@@ -2775,7 +2932,7 @@ const App: React.FC = () => {
         showToast(`Data ${featureName} berhasil disubmit & langsung update ke seluruh laporan!`, 'success');
       } else {
         setHasPendingSubmit(true);
-        saveUniversalFormDraftNow();
+        saveUniversalFormDraftNow(undefined, undefined, targetDate || undefined, true, targetForm);
         const rawReason = getLastFirestoreWriteErrorReason();
         const quotaHit = isQuotaExceeded() || rawReason === 'quota';
         if (quotaHit) {
@@ -2788,14 +2945,16 @@ const App: React.FC = () => {
           : 'error';
         setSubmitFailedPopup({
           featureName,
-          reason: resolvedReason
+          reason: resolvedReason,
+          targetForm,
+          targetDate
         });
         showToast(`Gagal Submit (${featureName}). Draft Tersimpan di perangkat.`, 'error');
       }
     };
     window.addEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
     return () => window.removeEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
-  }, [forceSync, showToast, clearSubmittedFormDraft, saveUniversalFormDraftNow]);
+  }, [forceSync, showToast, clearSubmittedFormDraft, saveUniversalFormDraftNow, resolveActiveContainerDate]);
 
   // Local draft cache & explicit Submit-only Firestore synchronization
   useEffect(() => {
@@ -2866,8 +3025,6 @@ const App: React.FC = () => {
     } catch (e) {
       console.error('[Offline Backup] Local save error:', e);
     }
-
-    setHasPendingSubmit(true);
 
     if (quotaExceededState) {
       setSyncStatus('error');
@@ -3703,6 +3860,20 @@ const App: React.FC = () => {
     }
   };
 
+  const salesFilters = useMemo(() => ({ ...filters, outlet: user.selectedOutlet }), [filters, user.selectedOutlet]);
+
+  const handleSalesUpdate = useCallback((v: any, p?: boolean, silent?: boolean) => {
+    const dailyRec = v.dailyRecording || (v.sales && v.sales.dailyRecording);
+    updateCurrentData({
+      sales: v,
+      dailyRecording: dailyRec
+    }, undefined, p !== undefined ? p : false, Boolean(silent));
+    try {
+      window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { sales: v } }));
+      window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { sales: v } }));
+    } catch (e) {}
+  }, [updateCurrentData]);
+
   const renderModule = () => {
     const moduleContent = (() => {
       switch (activeModule) {
@@ -3720,20 +3891,10 @@ const App: React.FC = () => {
           return <SalesModule 
             data={currentData.sales} 
             dailyTargets={currentData.dailyTargets} 
-            filters={{...filters, outlet: user.selectedOutlet}}
-            onUpdate={(v, p, silent) => {
-              const dailyRec = v.dailyRecording || (v.sales && v.sales.dailyRecording);
-              updateCurrentData({
-                sales: v,
-                dailyRecording: dailyRec
-              }, undefined, p !== undefined ? p : false, Boolean(silent));
-              try {
-                window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { sales: v } }));
-                window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { sales: v } }));
-              } catch (e) {}
-            }} 
+            filters={salesFilters}
+            onUpdate={handleSalesUpdate} 
             showToast={showToast} 
-            dailyCustomerSat={currentData.dailyCustomerSat || {}}
+            dailyCustomerSat={currentData.dailyCustomerSat || EMPTY_CUSTOMER_SAT_MAP}
           />;
         case ModuleType.WEEKLY_OVERTIME:
           return <WeeklyOvertimeInputModule
@@ -4133,7 +4294,7 @@ const App: React.FC = () => {
         </div>
       )}
 
-      {/* Submit Failed (Token / Quota / Offline) — Draft Tersimpan, Coba Lagi Modal */}
+      {/* Submit Failed (Token / Quota / Offline) — Pop-up Draft ONLY appears after Submit fails to save to server */}
       <AnimatePresence>
         {submitFailedPopup && (
           <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-md">
@@ -4141,7 +4302,7 @@ const App: React.FC = () => {
               initial={{ scale: 0.92, opacity: 0, y: 16 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.92, opacity: 0, y: 16 }}
-              className="bg-slate-900 border border-red-500/40 p-7 rounded-3xl shadow-2xl max-w-md w-full text-center space-y-6 relative overflow-hidden"
+              className="bg-slate-900 border border-red-500/40 p-7 rounded-3xl shadow-2xl max-w-lg w-full text-center space-y-5 relative overflow-hidden"
             >
               <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-red-500 via-amber-500 to-red-500"></div>
               <div className="w-16 h-16 bg-red-500/15 rounded-2xl flex items-center justify-center mx-auto border border-red-500/30">
@@ -4153,18 +4314,49 @@ const App: React.FC = () => {
                 </h3>
                 <p className="text-slate-300 text-xs font-bold leading-relaxed">
                   {submitFailedPopup.reason === 'quota'
-                    ? `Gagal Submit (${submitFailedPopup.featureName}) karena batas Token / Quota Firebase harian tercapai.`
+                    ? `Data (${submitFailedPopup.featureName}) gagal tersimpan di server karena batas Token / Quota Firebase harian tercapai.`
                     : submitFailedPopup.reason === 'offline'
-                    ? `Gagal Submit (${submitFailedPopup.featureName}) karena koneksi internet / server terputus.`
-                    : `Gagal Submit (${submitFailedPopup.featureName}) ke server Firebase.`}
-                  {' '}Draft Anda tetap aman tersimpan di perangkat ini dan tidak dihapus.
+                    ? `Data (${submitFailedPopup.featureName}) gagal tersimpan di server karena koneksi internet / server terputus.`
+                    : `Data (${submitFailedPopup.featureName}) gagal tersimpan ke server Firebase.`}
+                  {' '}Draft disimpan di perangkat agar data tidak hilang, atau hapus draft untuk langsung mengulang pengisian.
                 </p>
               </div>
-              <div className="grid grid-cols-2 gap-3">
+
+              {outletDraftEntries.length > 0 && (
+                <div className="max-h-36 overflow-y-auto space-y-1.5 text-left pr-1 custom-scrollbar">
+                  {outletDraftEntries.map(entry => (
+                    <div
+                      key={`popup-${entry.namaForm}::${entry.date}`}
+                      className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-800/80 border border-white/10 text-xs"
+                    >
+                      <span className="font-black text-amber-300">
+                        <i className="fas fa-calendar-day mr-1.5"></i>
+                        {formatIndoShortDate(entry.date)} • <span className="text-slate-300">{entry.formLabel}</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleDiscardDraftEntry(entry)}
+                        className="px-2.5 py-1 bg-red-500/20 hover:bg-red-600 text-red-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                      >
+                        Hapus
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2.5">
+                <button
+                  type="button"
+                  onClick={handleDeleteFailedSubmitDraft}
+                  className="py-3.5 bg-red-600/20 hover:bg-red-600 text-red-300 hover:text-white rounded-xl font-black text-[11px] uppercase tracking-wider transition-all border border-red-500/30 cursor-pointer"
+                >
+                  Hapus Draft
+                </button>
                 <button
                   type="button"
                   onClick={() => setSubmitFailedPopup(null)}
-                  className="py-3.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-black text-xs uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
+                  className="py-3.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-black text-[11px] uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
                 >
                   Tutup
                 </button>
@@ -4172,17 +4364,24 @@ const App: React.FC = () => {
                   type="button"
                   onClick={() => {
                     const featureTarget = submitFailedPopup.featureName;
+                    const tDate = submitFailedPopup.targetDate;
+                    const tForm = submitFailedPopup.targetForm;
                     resetQuotaExceeded();
                     clearLastFirestoreWriteErrorReason();
                     setQuotaExceededState(false);
                     setSubmitFailedPopup(null);
                     window.dispatchEvent(
                       new CustomEvent('appSubmitSyncFeature', {
-                        detail: { featureName: featureTarget, timestamp: Date.now() }
+                        detail: {
+                          featureName: featureTarget,
+                          targetDate: tDate,
+                          targetForm: tForm,
+                          timestamp: Date.now()
+                        }
                       })
                     );
                   }}
-                  className="py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-900/40 cursor-pointer"
+                  className="py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-[11px] uppercase tracking-wider transition-all shadow-lg shadow-emerald-900/40 cursor-pointer"
                 >
                   Coba Lagi
                 </button>
