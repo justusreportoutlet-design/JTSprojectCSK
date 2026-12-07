@@ -276,7 +276,13 @@ export function isOfflineError(error: unknown): boolean {
 }
 
 function checkQuota(): boolean {
-  return true;
+  if (!quotaExceeded) return true;
+  if (lastQuotaErrorTime > 0 && Date.now() - lastQuotaErrorTime >= QUOTA_RETRY_INTERVAL) {
+    quotaExceeded = false;
+    lastQuotaErrorTime = 0;
+    return true;
+  }
+  return false;
 }
 
 async function pruneOldNotifications(maxKeep: number = 50, force: boolean = false): Promise<void> {
@@ -1291,6 +1297,8 @@ async function executeFirestoreWrite(
       // Do not fail data save if notification write/prune fails
     }
 
+    quotaExceeded = false;
+    lastQuotaErrorTime = 0;
     lastWriteFailureReason = null;
     console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore (1x write to dashboards/${outletId}).`);
     return true;
@@ -1580,12 +1588,17 @@ export async function fetchSharedSystemConfigsFromServer(forceServer: boolean = 
 
   const readConfigDoc = async (docId: string) => {
     const ref = doc(db, 'system_config', docId);
+    const withTimeout = <T,>(promise: Promise<T>): Promise<T> =>
+      Promise.race([
+        promise,
+        new Promise<T>((_, reject) => setTimeout(() => reject(new Error('Config read timeout')), 3500))
+      ]);
     try {
-      const snap = forceServer ? await getDocFromServer(ref) : await getDoc(ref);
+      const snap = forceServer ? await withTimeout(getDocFromServer(ref)) : await withTimeout(getDoc(ref));
       return snap.exists() ? snap.data() : null;
     } catch {
       try {
-        const snap = await getDoc(ref);
+        const snap = await withTimeout(getDoc(ref));
         return snap.exists() ? snap.data() : null;
       } catch {
         return null;

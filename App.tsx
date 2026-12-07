@@ -644,6 +644,57 @@ const cleanOutletDataOfDefaultLogistics = (outletData: any) => {
   return cleaned;
 };
 
+class AppErrorBoundary extends React.Component<
+  { children: React.ReactNode },
+  { hasError: boolean; errorMessage: string }
+> {
+  declare props: { children: React.ReactNode };
+  state: { hasError: boolean; errorMessage: string } = { hasError: false, errorMessage: '' };
+  declare setState: (state: { hasError: boolean; errorMessage: string }) => void;
+
+  constructor(props: { children: React.ReactNode }) {
+    super(props);
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, errorMessage: error?.message || 'Terjadi kesalahan tampilan' };
+  }
+
+  componentDidCatch(error: Error) {
+    console.error('[AppErrorBoundary] UI render error caught:', error);
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="min-h-screen bg-slate-900 flex items-center justify-center p-6 text-center">
+          <div className="max-w-md w-full bg-slate-800/90 border border-white/10 rounded-3xl p-8 space-y-5 shadow-2xl">
+            <div className="w-16 h-16 mx-auto rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center text-amber-400">
+              <i className="fas fa-rotate-right text-2xl"></i>
+            </div>
+            <div className="space-y-2">
+              <h2 className="text-lg font-black text-white uppercase tracking-tight">Tampilan Perlu Disegarkan</h2>
+              <p className="text-xs text-slate-300 font-semibold leading-relaxed">
+                Sesi login berhasil, namun ada komponen yang gagal dimuat. Klik tombol di bawah untuk melanjutkan.
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                this.setState({ hasError: false, errorMessage: '' });
+              }}
+              className="w-full py-3.5 bg-indigo-600 hover:bg-indigo-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all cursor-pointer"
+            >
+              Buka Kembali Aplikasi
+            </button>
+          </div>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
+}
+
 const App: React.FC = () => {
   const [user, setUser] = useState<User>({ email: '', isLoggedIn: false });
   const [isAuthReady, setIsAuthReady] = useState(false);
@@ -777,6 +828,8 @@ const App: React.FC = () => {
   const filtersStartDateRef = useRef<string>(toLocalDateStr(new Date()));
   const activeDomDateRef = useRef<string | null>(null);
   const draftCaptureTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loginInFlightKeyRef = useRef<string | null>(null);
+  const activeSessionKeyRef = useRef<string | null>(null);
   useEffect(() => {
     selectedOutletRef.current = user.selectedOutlet;
     userEmailRef.current = (user.email || '').trim().toLowerCase();
@@ -2317,6 +2370,15 @@ const App: React.FC = () => {
 
   const handleLogin = async (email: string, outlet: Outlet, redirectToDashboard: boolean = true) => {
     if (isLoggingOutRef.current) return;
+
+    const cleanEmail = (email || '').trim().toLowerCase();
+    const outletKey = outlet;
+    const sessionKey = `${cleanEmail}::${outletKey}`;
+
+    if (loginInFlightKeyRef.current === sessionKey) return;
+    if (!redirectToDashboard && activeSessionKeyRef.current === sessionKey) return;
+
+    loginInFlightKeyRef.current = sessionKey;
     isHydrated.current = false;
     setIsRefreshing(true);
 
@@ -2330,9 +2392,12 @@ const App: React.FC = () => {
       safeStorage.setItem('BARN_ACTIVE_MODULE', ModuleType.DASHBOARD);
     }
 
-    const cleanEmail = (email || '').trim().toLowerCase();
-    const outletKey = outlet;
     let loginAborted = false;
+    const withLockTimeout = <T,>(promise: Promise<T>, fallback: T, ms: number = 4000): Promise<T> =>
+      Promise.race([
+        promise.catch(() => fallback),
+        new Promise<T>(resolve => setTimeout(() => resolve(fallback), ms))
+      ]);
 
     try {
       // 1. Ensure Firebase authentication is initialized (non-blocking race)
@@ -2349,9 +2414,14 @@ const App: React.FC = () => {
       }
 
       // Enforce exclusive outlet lock: reject other users while this outlet is open
-      const outletLockRes = await claimOutletLock(outletKey, cleanEmail);
+      const outletLockRes = await withLockTimeout(
+        claimOutletLock(outletKey, cleanEmail),
+        { allowed: true } as { allowed: boolean; lockedByEmail?: string; lockedOutlet?: string },
+        4000
+      );
       if (!outletLockRes.allowed) {
         loginAborted = true;
+        activeSessionKeyRef.current = null;
         safeStorage.removeItem('BARN_USER_SESSION');
         safeStorage.removeItem('MANUAL_USER_EMAIL');
         safeStorage.removeItem('BARN_SELECTED_OUTLET');
@@ -2368,9 +2438,14 @@ const App: React.FC = () => {
       }
 
       // Enforce single active user per email across all outlets/devices
-      const lockRes = await claimEmailSessionLock(cleanEmail, outletKey);
+      const lockRes = await withLockTimeout(
+        claimEmailSessionLock(cleanEmail, outletKey),
+        { allowed: true } as { allowed: boolean; activeOutlet?: string },
+        4000
+      );
       if (!lockRes.allowed) {
         loginAborted = true;
+        activeSessionKeyRef.current = null;
         await releaseOutletLock(outletKey).catch(() => {});
         safeStorage.removeItem('BARN_USER_SESSION');
         safeStorage.removeItem('MANUAL_USER_EMAIL');
@@ -2627,10 +2702,15 @@ const App: React.FC = () => {
     } catch (loginError) {
       console.warn('[handleLogin] Notice during login data hydration:', loginError);
     } finally {
+      if (loginInFlightKeyRef.current === sessionKey) {
+        loginInFlightKeyRef.current = null;
+      }
       if (loginAborted || isLoggingOutRef.current) {
         setIsRefreshing(false);
         return;
       }
+      isHydrated.current = true;
+      activeSessionKeyRef.current = sessionKey;
       const loginTs = Date.now();
       lastActivityRef.current = loginTs;
       safeStorage.setItem('BARN_LAST_ACTIVITY_AT', String(loginTs));
@@ -2652,7 +2732,7 @@ const App: React.FC = () => {
   };
 
   const forceSync = useCallback(async (): Promise<boolean> => {
-    if (!user.isLoggedIn || !user.selectedOutlet || isQuotaExceeded()) return false;
+    if (!user.isLoggedIn || !user.selectedOutlet) return false;
     
     setSyncStatus('syncing');
     
@@ -2814,7 +2894,19 @@ const App: React.FC = () => {
         if (oSuccess) {
           userEditedKeysRef.current.clear();
           pendingSubmitFeatureRef.current = null;
+          resetQuotaExceeded();
+          clearLastFirestoreWriteErrorReason();
+          setQuotaExceededState(false);
           clearSubmittedFormDraft(user.selectedOutlet!, activeFormNameRef.current);
+          try {
+            const syncedEntries = collectOutletFormDraftEntries(user.selectedOutlet!, filtersStartDateRef.current, false);
+            syncedEntries.forEach(entry => {
+              if (entry.hasStatePatch || entry.submitFailed) {
+                clearSubmittedFormDraft(user.selectedOutlet!, entry.namaForm, entry.date);
+              }
+            });
+            writeFailedSubmitMarkers(user.selectedOutlet!, {});
+          } catch {}
           globalFields.forEach(field => {
             lastSyncedGlobal.current[field] = JSON.stringify((effectiveGlobalData as any)[field]);
           });
@@ -2826,7 +2918,7 @@ const App: React.FC = () => {
             const emailKey = user.email!.toLowerCase();
             const outletKey = user.selectedOutlet!;
             const nowSavedMs = Date.now();
-            // Keep submitted draft persisted per outlet even after Submit & Logout so user can Submit Ulang without retyping
+            // Keep submitted snapshot per outlet for offline reload, with isPendingSync: false (NOT a failed draft)
             safeStorage.setItem(`BARN_OUTLET_DRAFT_${outletKey}`, JSON.stringify({
               globalData: effectiveGlobalData,
               outletMonthlyData: effectiveMonthlyData,
@@ -2884,6 +2976,7 @@ const App: React.FC = () => {
     if (ok) {
       setSubmitFailedPopup(null);
       clearSubmittedFormDraft(user.selectedOutlet!, activeFormNameRef.current);
+      setHasPendingSubmit(false);
       showToast("Data berhasil disubmit & langsung update ke seluruh laporan!", "success");
     } else {
       triggerSubmitFailedModal(submitFeature || FORM_DISPLAY_NAMES[activeFormNameRef.current || ''] || 'Data Outlet');
@@ -2903,6 +2996,11 @@ const App: React.FC = () => {
         clearTimeout(draftCaptureTimeoutRef.current);
         draftCaptureTimeoutRef.current = null;
       }
+      // Allow explicit manual Submit to attempt live Firestore write & detect whether quota is exceeded
+      resetQuotaExceeded();
+      clearLastFirestoreWriteErrorReason();
+      setQuotaExceededState(false);
+
       saveUniversalFormDraftNow(undefined, undefined, targetDate || undefined, false, targetForm);
       // Allow pending React setState updates from child onUpdate(...) to flush into flushPendingSyncRef
       await new Promise(resolve => setTimeout(resolve, 60));
@@ -2918,17 +3016,23 @@ const App: React.FC = () => {
 
       if (ok) {
         setSubmitFailedPopup(null);
-        if (clearAllStateDrafts && selectedOutletRef.current) {
+        resetQuotaExceeded();
+        clearLastFirestoreWriteErrorReason();
+        setQuotaExceededState(false);
+        if (selectedOutletRef.current) {
           const allEntries = collectOutletFormDraftEntries(selectedOutletRef.current, filtersStartDateRef.current, false);
           allEntries.forEach(entry => {
-            if (entry.hasStatePatch || entry.submitFailed) {
+            if (clearAllStateDrafts || entry.hasStatePatch || entry.submitFailed || (targetForm && entry.namaForm === targetForm)) {
               clearSubmittedFormDraft(selectedOutletRef.current, entry.namaForm, entry.date);
             }
           });
-        } else {
-          clearSubmittedFormDraft(selectedOutletRef.current, targetForm, targetDate);
+          if (targetForm) {
+            clearSubmittedFormDraft(selectedOutletRef.current, targetForm, targetDate);
+          }
+          writeFailedSubmitMarkers(selectedOutletRef.current, {});
         }
         setHasPendingSubmit(false);
+        setDraftRevision(v => v + 1);
         showToast(`Data ${featureName} berhasil disubmit & langsung update ke seluruh laporan!`, 'success');
       } else {
         setHasPendingSubmit(true);
@@ -3028,7 +3132,6 @@ const App: React.FC = () => {
 
     if (quotaExceededState) {
       setSyncStatus('error');
-      return;
     }
 
     if (syncTimeout.current) clearTimeout(syncTimeout.current);
@@ -3105,7 +3208,19 @@ const App: React.FC = () => {
           if (submitFeature && pendingSubmitFeatureRef.current === submitFeature) {
             pendingSubmitFeatureRef.current = null;
           }
+          resetQuotaExceeded();
+          clearLastFirestoreWriteErrorReason();
+          setQuotaExceededState(false);
           clearSubmittedFormDraft(targetOutletId, activeFormNameRef.current);
+          try {
+            const syncedEntries = collectOutletFormDraftEntries(targetOutletId, filtersStartDateRef.current, false);
+            syncedEntries.forEach(entry => {
+              if (entry.hasStatePatch || entry.submitFailed) {
+                clearSubmittedFormDraft(targetOutletId, entry.namaForm, entry.date);
+              }
+            });
+            writeFailedSubmitMarkers(targetOutletId, {});
+          } catch {}
           if (globalChanged) {
             Object.keys(changedGlobalFields).forEach(field => {
               lastSyncedGlobal.current[field] = JSON.stringify(changedGlobalFields[field]);
@@ -3636,6 +3751,8 @@ const App: React.FC = () => {
       }
 
       // 3. Reset state so LoginModule renders cleanly
+      activeSessionKeyRef.current = null;
+      loginInFlightKeyRef.current = null;
       userEditedKeysRef.current.clear();
       pendingSubmitFeatureRef.current = null;
       setHasPendingSubmit(false);
@@ -3794,6 +3911,20 @@ const App: React.FC = () => {
     }
   }, [showToast]);
 
+  const salesFilters = useMemo(() => ({ ...filters, outlet: user.selectedOutlet }), [filters, user.selectedOutlet]);
+
+  const handleSalesUpdate = useCallback((v: any, p?: boolean, silent?: boolean) => {
+    const dailyRec = v.dailyRecording || (v.sales && v.sales.dailyRecording);
+    updateCurrentData({
+      sales: v,
+      dailyRecording: dailyRec
+    }, undefined, p !== undefined ? p : false, Boolean(silent));
+    try {
+      window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { sales: v } }));
+      window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { sales: v } }));
+    } catch (e) {}
+  }, [updateCurrentData]);
+
   if (!isAuthReady) {
     return (
       <div className="min-h-screen bg-slate-900 flex items-center justify-center">
@@ -3819,10 +3950,8 @@ const App: React.FC = () => {
     );
   }
 
-  const filteredStaffList = currentData.staffList.filter(s => 
-    (!user.selectedOutlet || user.selectedOutlet === 'ALL' || s.outlet === user.selectedOutlet) && 
-    (s.status === 'ACTIVE' || !s.status)
-  );
+  const safeStaffList = Array.isArray(currentData.staffList) ? currentData.staffList : [];
+  void safeStaffList;
 
   const handleModuleSelect = (module: ModuleType, tab?: any) => {
 
@@ -3859,20 +3988,6 @@ const App: React.FC = () => {
       setIsPublicView(false);
     }
   };
-
-  const salesFilters = useMemo(() => ({ ...filters, outlet: user.selectedOutlet }), [filters, user.selectedOutlet]);
-
-  const handleSalesUpdate = useCallback((v: any, p?: boolean, silent?: boolean) => {
-    const dailyRec = v.dailyRecording || (v.sales && v.sales.dailyRecording);
-    updateCurrentData({
-      sales: v,
-      dailyRecording: dailyRec
-    }, undefined, p !== undefined ? p : false, Boolean(silent));
-    try {
-      window.dispatchEvent(new CustomEvent('dailyRevenueUpdated', { detail: { sales: v } }));
-      window.dispatchEvent(new CustomEvent('appSalesUpdated', { detail: { sales: v } }));
-    } catch (e) {}
-  }, [updateCurrentData]);
 
   const renderModule = () => {
     const moduleContent = (() => {
@@ -4151,26 +4266,27 @@ const App: React.FC = () => {
             toast={toast}
           />
         </div>
-        {isQuotaExceeded() && (
+        {(quotaExceededState || isQuotaExceeded()) && (
           <div className="max-w-7xl mx-auto mb-6">
             <div className="bg-red-500/10 border border-red-500/20 rounded-xl p-4 flex items-center justify-between gap-4 text-red-400">
               <div className="flex items-center gap-4">
                 <i className="fas fa-exclamation-triangle text-xl"></i>
                 <div>
-                  <p className="font-black text-xs uppercase tracking-widest">Firestore Quota Exceeded</p>
-                  <p className="text-[10px] font-bold opacity-80 uppercase">Free daily write units reached. Auto-save is paused for 1 hour to prevent errors. Your changes are currently local-only.</p>
+                  <p className="font-black text-xs uppercase tracking-widest">Token / Quota Firebase Exceeded</p>
+                  <p className="text-[10px] font-bold opacity-80 uppercase">Batas penulisan harian Firebase tercapai. Data yang sudah disubmit tersimpan sebagai Draft lokal. Klik Coba Submit Ulang saat kuota tersedia.</p>
                 </div>
               </div>
               <button 
+                type="button"
                 onClick={() => {
                   resetQuotaExceeded();
+                  clearLastFirestoreWriteErrorReason();
                   setQuotaExceededState(false);
-                  setSyncStatus('syncing');
-                  setSyncTrigger(prev => prev + 1);
+                  void forceSync();
                 }}
-                className="px-4 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-400 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all border border-red-500/20"
+                className="px-4 py-2 bg-red-500/20 hover:bg-red-500/30 text-red-400 rounded-lg text-[9px] font-black uppercase tracking-widest transition-all border border-red-500/20 cursor-pointer shrink-0"
               >
-                Retry Sync
+                Coba Submit Ulang
               </button>
             </div>
           </div>
@@ -4547,4 +4663,10 @@ const App: React.FC = () => {
   );
 };
 
-export default App;
+const WrappedApp: React.FC = () => (
+  <AppErrorBoundary>
+    <App />
+  </AppErrorBoundary>
+);
+
+export default WrappedApp;

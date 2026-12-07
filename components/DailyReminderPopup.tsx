@@ -139,14 +139,14 @@ export const DailyReminderPopup: React.FC<DailyReminderPopupProps> = ({ user, is
   return (
     <AnimatePresence>
       {isOpen && isOnDashboard && (
-        <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-black/60 backdrop-blur-sm pointer-events-auto">
-          {/* Animated Blinking Card */}
+        <div className="fixed bottom-24 right-4 sm:right-6 z-[95] max-w-sm w-[calc(100vw-2rem)] pointer-events-none">
+          {/* Non-blocking Floating Card */}
           <motion.div
-            initial={{ scale: 0.8, opacity: 0, y: 30 }}
+            initial={{ scale: 0.9, opacity: 0, y: 24 }}
             animate={{ scale: 1, opacity: 1, y: 0 }}
-            exit={{ scale: 0.85, opacity: 0, y: 20 }}
+            exit={{ scale: 0.9, opacity: 0, y: 20 }}
             transition={{ type: 'spring', stiffness: 350, damping: 25 }}
-            className="relative w-full max-w-lg bg-gradient-to-b from-slate-900 via-amber-950/40 to-slate-950 text-white rounded-3xl p-6 sm:p-8 shadow-[0_0_50px_rgba(245,158,11,0.35)] border-2 border-amber-400 overflow-hidden text-center"
+            className="pointer-events-auto relative w-full bg-gradient-to-b from-slate-900 via-amber-950/50 to-slate-950 text-white rounded-3xl p-5 shadow-[0_0_40px_rgba(245,158,11,0.35)] border-2 border-amber-400 overflow-hidden text-center"
             style={{
               animation: 'pulseBlink 1s infinite alternate ease-in-out'
             }}
