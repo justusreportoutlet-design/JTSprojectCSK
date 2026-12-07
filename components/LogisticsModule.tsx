@@ -153,26 +153,8 @@ export const LogisticsModule: React.FC<LogisticsModuleProps> = ({
         logisticPeriodPrices: data.logisticPeriodPrices || {}
       };
 
-      // 1. Update parent App state with priority
-      onUpdate(payload, true);
+      onUpdate(payload, false);
 
-      // 2. Direct high-priority save to Firestore and Server API
-      const userEmail = safeStorage.getItem('MANUAL_USER_EMAIL') || safeStorage.getItem('BARN_USER_SESSION') || 'outlet-logistics@system';
-      const mKey = filterMonth || String(new Date().getMonth());
-      const savedOk = await saveOutletData(
-        userEmail,
-        selectedOutlet || 'UNKNOWN',
-        { [mKey]: payload },
-        undefined,
-        payload,
-        true, // isPriority: true executes immediately
-        {
-          explicitNotifMessage: 'Menyimpan data Rekapan Logistik',
-          changedFeatureKeys: Object.keys(payload)
-        }
-      );
-
-      // 3. Broadcast immediate priority sync event across app
       window.dispatchEvent(
         new CustomEvent('appSubmitSyncFeature', {
           detail: { featureName: 'Rekapan Logistik', timestamp: Date.now() }
@@ -180,14 +162,9 @@ export const LogisticsModule: React.FC<LogisticsModuleProps> = ({
       );
 
       setLastSavedTime(new Date());
-      if (savedOk) {
-        showToast(`Data Rekapan Logistik ${selectedOutlet ? `(${selectedOutlet}) ` : ''}berhasil disubmit & disinkronkan ke server!`, 'success');
-      } else {
-        showToast(`Data logistik tersimpan di memori lokal. Sinkronisasi server sedang berjalan.`, 'info');
-      }
     } catch (err) {
       console.error('[Logistics] Submit error:', err);
-      showToast('Gagal menyimpan data logistik. Silakan periksa koneksi internet.', 'error');
+      showToast('Gagal menyiapkan submit data logistik.', 'error');
     } finally {
       setIsSubmitting(false);
     }

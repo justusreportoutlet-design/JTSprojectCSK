@@ -1,7 +1,7 @@
 import React, { useState, useCallback, useEffect, useMemo, useRef } from 'react';
 import { ModuleType, AppState, User, SyncStatus, Outlet, Notification, LeaveRecord, CustomSupplier } from './types';
 import { INITIAL_STATE, ROLES_BY_DIVISION, DIVISIONS, getActiveOutletNames, getAllOutletConfigs, saveActiveOutletConfigs, isOutletInactive, getStoredCustomSuppliers, normalizeOutletKey } from './constants';
-import { fetchUserData, saveGlobalData, saveOutletData, flushPendingOutletSaves, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson, subscribeSyncManifest, subscribeOutletDocument, claimOutletLock, refreshOutletLock, releaseOutletLock, releaseLocksOnUnload } from './services/cloudService';
+import { fetchUserData, saveOutletData, startNotificationListener, isQuotaExceeded, resetQuotaExceeded, fetchAllOutletsData, testConnection, claimEmailSessionLock, refreshEmailSessionLock, releaseEmailSessionLock, syncLatestChangesIfNeeded, fetchSharedSystemConfigsFromServer, getSyncManifestSnapshot, isBackendSyncAvailable, fetchServerJson, subscribeOutletDocument, subscribeDashboardsCollection, getLastFirestoreWriteErrorReason, clearLastFirestoreWriteErrorReason, claimOutletLock, refreshOutletLock, releaseOutletLock, releaseLocksOnUnload } from './services/cloudService';
 import { safeStorage, safeClipboard, safeWindow } from './lib/safeStorage';
 import { toLocalDateStr } from './lib/dateUtils';
 import { calculateLeaveEntitlement } from './lib/staffUtils';
@@ -216,6 +216,14 @@ interface UniversalDraftFieldItem {
   checked?: boolean;
 }
 
+interface UniversalFormDateDraft {
+  date: string;
+  updatedAt: number;
+  domFields: UniversalDraftFieldItem[];
+  globalPatch?: Record<string, any>;
+  monthlyPatch?: Record<string, any>;
+}
+
 interface UniversalFormDraftPayload {
   outletId: string;
   namaForm: string;
@@ -223,7 +231,196 @@ interface UniversalFormDraftPayload {
   domFields: UniversalDraftFieldItem[];
   globalPatch?: Record<string, any>;
   monthlyPatch?: Record<string, any>;
+  entriesByDate?: Record<string, UniversalFormDateDraft>;
 }
+
+interface OutletFormDraftEntry {
+  outletId: string;
+  namaForm: string;
+  formLabel: string;
+  date: string;
+  updatedAt: number;
+  domFields: UniversalDraftFieldItem[];
+  globalPatch?: Record<string, any>;
+  monthlyPatch?: Record<string, any>;
+  hasStatePatch: boolean;
+  source: 'universal' | 'sales_local';
+}
+
+const DATE_KEY_PATTERN = /^\d{4}-\d{2}-\d{2}$/;
+
+const extractDateKeysFromPatch = (obj: any, depth: number = 0): string[] => {
+  if (!obj || typeof obj !== 'object' || depth > 3) return [];
+  const dates = new Set<string>();
+  if (Array.isArray(obj)) {
+    obj.forEach(item => {
+      if (item && typeof item === 'object' && typeof item.date === 'string' && DATE_KEY_PATTERN.test(item.date)) {
+        dates.add(item.date);
+      }
+    });
+    return Array.from(dates);
+  }
+  Object.entries(obj).forEach(([k, v]) => {
+    if (DATE_KEY_PATTERN.test(k) && isNonEmptyValue(v)) {
+      dates.add(k);
+    } else if (v && typeof v === 'object' && depth < 3) {
+      extractDateKeysFromPatch(v, depth + 1).forEach(d => dates.add(d));
+    }
+  });
+  return Array.from(dates);
+};
+
+const hasMeaningfulDomFields = (fields?: UniversalDraftFieldItem[]): boolean => {
+  if (!Array.isArray(fields) || fields.length === 0) return false;
+  return fields.some(f => {
+    if (!f || f.type === 'date') return false;
+    if (f.type === 'checkbox' || f.type === 'radio') return Boolean(f.checked);
+    return typeof f.value === 'string' && f.value.trim().length > 0;
+  });
+};
+
+const getFormDraftEntriesMap = (
+  payload: UniversalFormDraftPayload | null | undefined,
+  fallbackDate: string
+): Record<string, UniversalFormDateDraft> => {
+  if (!payload || typeof payload !== 'object') return {};
+  const result: Record<string, UniversalFormDateDraft> = {};
+
+  if (payload.entriesByDate && typeof payload.entriesByDate === 'object') {
+    Object.entries(payload.entriesByDate).forEach(([dateKey, entry]) => {
+      if (!entry || typeof entry !== 'object') return;
+      const validDate = DATE_KEY_PATTERN.test(dateKey) ? dateKey : (DATE_KEY_PATTERN.test(entry.date) ? entry.date : fallbackDate);
+      const hasDom = hasMeaningfulDomFields(entry.domFields);
+      const hasG = Boolean(entry.globalPatch && isNonEmptyValue(entry.globalPatch));
+      const hasM = Boolean(entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch));
+      if (hasDom || hasG || hasM) {
+        result[validDate] = {
+          date: validDate,
+          updatedAt: entry.updatedAt || payload.updatedAt || Date.now(),
+          domFields: Array.isArray(entry.domFields) ? entry.domFields : [],
+          ...(hasG ? { globalPatch: entry.globalPatch } : {}),
+          ...(hasM ? { monthlyPatch: entry.monthlyPatch } : {})
+        };
+      }
+    });
+  }
+
+  if (Object.keys(result).length === 0) {
+    const hasDom = hasMeaningfulDomFields(payload.domFields);
+    const hasG = Boolean(payload.globalPatch && isNonEmptyValue(payload.globalPatch));
+    const hasM = Boolean(payload.monthlyPatch && isNonEmptyValue(payload.monthlyPatch));
+    if (hasDom || hasG || hasM) {
+      const detectedDates = [
+        ...extractDateKeysFromPatch(payload.globalPatch),
+        ...extractDateKeysFromPatch(payload.monthlyPatch)
+      ];
+      const legacyDate =
+        detectedDates[0] ||
+        (payload.updatedAt ? toLocalDateStr(new Date(payload.updatedAt)) : fallbackDate) ||
+        fallbackDate;
+      result[legacyDate] = {
+        date: legacyDate,
+        updatedAt: payload.updatedAt || Date.now(),
+        domFields: Array.isArray(payload.domFields) ? payload.domFields : [],
+        ...(hasG ? { globalPatch: payload.globalPatch } : {}),
+        ...(hasM ? { monthlyPatch: payload.monthlyPatch } : {})
+      };
+    }
+  }
+
+  return result;
+};
+
+const collectOutletFormDraftEntries = (outletId?: string, fallbackDate: string = toLocalDateStr(new Date())): OutletFormDraftEntry[] => {
+  if (!outletId || typeof window === 'undefined') return [];
+  const entries: OutletFormDraftEntry[] = [];
+  const prefix = `BARN_FORM_DRAFT_${outletId.trim()}_`;
+  const salesPrefix = `BARN_SALES_FORM_DRAFT_${outletId.trim()}_`;
+  const seenFormDate = new Set<string>();
+
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (!key) continue;
+
+      if (key.startsWith(prefix)) {
+        const namaForm = key.slice(prefix.length);
+        const raw = safeStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          const parsed: UniversalFormDraftPayload = JSON.parse(raw);
+          const dateMap = getFormDraftEntriesMap(parsed, fallbackDate);
+          Object.values(dateMap).forEach(entry => {
+            const hasStatePatch = Boolean(
+              (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) ||
+              (entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch))
+            );
+            const sig = `${namaForm}::${entry.date}`;
+            seenFormDate.add(sig);
+            entries.push({
+              outletId: outletId.trim(),
+              namaForm,
+              formLabel: FORM_DISPLAY_NAMES[namaForm] || namaForm,
+              date: entry.date,
+              updatedAt: entry.updatedAt || parsed.updatedAt || Date.now(),
+              domFields: entry.domFields || [],
+              globalPatch: entry.globalPatch,
+              monthlyPatch: entry.monthlyPatch,
+              hasStatePatch,
+              source: 'universal'
+            });
+          });
+        } catch {
+          // Ignore malformed draft JSON
+        }
+      } else if (key.startsWith(salesPrefix)) {
+        const dateStr = key.slice(salesPrefix.length);
+        if (!DATE_KEY_PATTERN.test(dateStr)) continue;
+        const sig = `${ModuleType.SALES}::${dateStr}`;
+        if (seenFormDate.has(sig)) continue;
+        const raw = safeStorage.getItem(key);
+        if (!raw) continue;
+        try {
+          const parsed = JSON.parse(raw);
+          if (parsed && isNonEmptyValue(parsed)) {
+            seenFormDate.add(sig);
+            entries.push({
+              outletId: outletId.trim(),
+              namaForm: ModuleType.SALES,
+              formLabel: FORM_DISPLAY_NAMES[ModuleType.SALES] || 'Sales & Revenue',
+              date: dateStr,
+              updatedAt: parsed.updatedAt || Date.now(),
+              domFields: [],
+              hasStatePatch: false,
+              source: 'sales_local'
+            });
+          }
+        } catch {
+          // Ignore malformed draft
+        }
+      }
+    }
+  } catch {
+    // Ignore storage enumeration failure
+  }
+
+  entries.sort((a, b) => {
+    if (b.date !== a.date) return b.date.localeCompare(a.date);
+    return b.updatedAt - a.updatedAt;
+  });
+  return entries;
+};
+
+const formatIndoShortDate = (dateStr: string): string => {
+  if (!DATE_KEY_PATTERN.test(dateStr)) return dateStr;
+  try {
+    const [y, m, d] = dateStr.split('-').map(Number);
+    const dt = new Date(y, m - 1, d);
+    return dt.toLocaleDateString('id-ID', { day: '2-digit', month: 'short', year: 'numeric' });
+  } catch {
+    return dateStr;
+  }
+};
 
 const captureDomFormFields = (container: HTMLElement | null): UniversalDraftFieldItem[] => {
   if (!container) return [];
@@ -428,7 +625,14 @@ const App: React.FC = () => {
     outletId: string;
     namaForm: string;
     formLabel: string;
+    activeDate: string;
+    entries: OutletFormDraftEntry[];
     draft: UniversalFormDraftPayload;
+  } | null>(null);
+  const [draftRevision, setDraftRevision] = useState(0);
+  const [submitFailedPopup, setSubmitFailedPopup] = useState<{
+    featureName: string;
+    reason: 'quota' | 'offline' | 'error';
   } | null>(null);
 
   const isViewOnlyOrReportModule =
@@ -495,6 +699,8 @@ const App: React.FC = () => {
   const isRestoringFormDraftRef = useRef<boolean>(false);
   const promptedFormVisitKeyRef = useRef<string | null>(null);
   const pendingFormDraftPromptRef = useRef(pendingFormDraftPrompt);
+  const filtersStartDateRef = useRef<string>(toLocalDateStr(new Date()));
+  const activeDomDateRef = useRef<string | null>(null);
   useEffect(() => {
     selectedOutletRef.current = user.selectedOutlet;
     userEmailRef.current = (user.email || '').trim().toLowerCase();
@@ -599,6 +805,9 @@ const App: React.FC = () => {
 
   useEffect(() => {
     safeStorage.setItem('BARN_FILTERS', JSON.stringify(filters));
+    filtersStartDateRef.current = filters.startDate;
+    activeDomDateRef.current = filters.startDate;
+    setDraftRevision(v => v + 1);
   }, [filters]);
 
   useEffect(() => {
@@ -1247,17 +1456,62 @@ const App: React.FC = () => {
   }, []);
 
   // Separated Listeners:
-  // 1. Form Input pages: ZERO onSnapshot listeners (pure local state + auto-save draft to localStorage).
-  // 2. View-Only Dashboard / Laporan pages: direct onSnapshot on dashboards/{outletId} (or sync_manifest for All-Outlets Regional).
+  // 1. Form Input pages: ZERO onSnapshot listeners (pure local state + localStorage draft only).
+  // 2. Halaman Laporan (REKAPAN / REGIONAL_REPORT / Public / ALL): direct onSnapshot on dashboards collection.
+  // 3. View-Only Dashboard single-outlet: direct onSnapshot on dashboards/{outletId}.
   useEffect(() => {
     if ((!user.isLoggedIn && !isPublicView) || !isViewOnlyOrReportModule) {
       return;
     }
 
     const activeOutlet = user.selectedOutlet;
-    const isSingleOutletView = Boolean(user.isLoggedIn && activeOutlet && activeOutlet !== 'ALL' && !isPublicView);
+    const isReportCollectionMode =
+      isPublicView ||
+      activeModule === ModuleType.REKAPAN ||
+      activeModule === ModuleType.REGIONAL_REPORT ||
+      !activeOutlet ||
+      activeOutlet === 'ALL';
 
-    if (isSingleOutletView && activeOutlet) {
+    if (isReportCollectionMode) {
+      setIsAllOutletsLoading(true);
+      const unsubscribeDashboards = subscribeDashboardsCollection((changedOutlets, meta) => {
+        const changedKeys = Object.keys(changedOutlets || {});
+        if (changedKeys.length > 0) {
+          setAllOutletsData(prev => ({ ...prev, ...changedOutlets }));
+
+          const currentOutlet = selectedOutletRef.current;
+          if (currentOutlet && currentOutlet !== 'ALL') {
+            const matchedKey = changedKeys.find(
+              k =>
+                k.trim().toUpperCase() === currentOutlet.trim().toUpperCase() ||
+                (normalizeOutletKey(currentOutlet) && normalizeOutletKey(k) === normalizeOutletKey(currentOutlet))
+            );
+            if (matchedKey && changedOutlets[matchedKey]) {
+              applySubmittedOutletSnapshot(matchedKey, changedOutlets[matchedKey], {
+                lastUpdatedBy: meta.lastUpdatedBy,
+                updatedAtIso: meta.updatedAtIso
+              });
+            }
+          }
+        }
+
+        if (meta.updatedAtIso || meta.lastUpdatedBy || meta.lastUpdatedOutlet) {
+          setLastSyncInfo(prev => ({
+            at: meta.updatedAtIso || prev.at || new Date().toISOString(),
+            by: meta.lastUpdatedBy || prev.by || null,
+            outlet: meta.lastUpdatedOutlet || prev.outlet || null
+          }));
+        }
+        setIsAllOutletsLoading(false);
+        setSyncStatus('online');
+      });
+
+      return () => {
+        unsubscribeDashboards();
+      };
+    }
+
+    if (activeOutlet) {
       const unsubscribeOutlet = subscribeOutletDocument(activeOutlet, ({ outletId, data, lastUpdatedBy, updatedAtIso }) => {
         applySubmittedOutletSnapshot(outletId, data, { lastUpdatedBy, updatedAtIso });
         setSyncStatus('online');
@@ -1266,46 +1520,7 @@ const App: React.FC = () => {
         unsubscribeOutlet();
       };
     }
-
-    const runLightweightManifestCheck = () => {
-      if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return;
-      if (!isViewOnlyOrReportModeRef.current) return;
-      syncLatestChangesIfNeeded({
-        activeOutlet: selectedOutletRef.current,
-        minIntervalMs: 35000
-      }).then((res) => {
-        applyDeltaSyncResult(res, false);
-        setSyncStatus('online');
-      }).catch(() => {});
-    };
-
-    const unsubscribeManifest = subscribeSyncManifest((manifest) => {
-      syncLatestChangesIfNeeded({
-        activeOutlet: selectedOutletRef.current,
-        manifestOverride: manifest
-      }).then((res) => {
-        applyDeltaSyncResult(res, false);
-        setSyncStatus('online');
-      }).catch(() => {});
-    });
-
-    const handleVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        runLightweightManifestCheck();
-      }
-    };
-    const handleFocus = () => {
-      runLightweightManifestCheck();
-    };
-
-    document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('focus', handleFocus);
-    return () => {
-      unsubscribeManifest();
-      document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('focus', handleFocus);
-    };
-  }, [user.isLoggedIn, user.selectedOutlet, isPublicView, isViewOnlyOrReportModule, applyDeltaSyncResult, applySubmittedOutletSnapshot]);
+  }, [user.isLoggedIn, user.selectedOutlet, isPublicView, isViewOnlyOrReportModule, activeModule, applySubmittedOutletSnapshot]);
 
   // Load saved localStorage draft automatically when opening a Form Input page
   useEffect(() => {
@@ -1340,7 +1555,7 @@ const App: React.FC = () => {
     }
   }, [isViewOnlyOrReportModule, user.isLoggedIn, user.selectedOutlet]);
 
-  // Universal Form Draft Prompt ("Lanjutkan / Buang") when opening any input form
+  // Universal Form Draft Prompt ("Lanjutkan / Buang") when opening any input form or switching to a date with saved draft
   useEffect(() => {
     if (!user.isLoggedIn || !user.selectedOutlet || !activeFormName || !isHydrated.current) {
       promptedFormVisitKeyRef.current = null;
@@ -1349,37 +1564,72 @@ const App: React.FC = () => {
     }
 
     const outletId = user.selectedOutlet;
+    const currentActiveDate = activeDomDateRef.current || filters.startDate || toLocalDateStr(new Date());
     const visitKey = `${outletId}::${activeFormName}`;
-    if (promptedFormVisitKeyRef.current === visitKey) return;
-    promptedFormVisitKeyRef.current = visitKey;
+    const isInitialFormOpen = promptedFormVisitKeyRef.current !== visitKey;
+    const dateVisitKey = `${outletId}::${activeFormName}::${currentActiveDate}`;
 
-    try {
-      const key = getFormDraftStorageKey(outletId, activeFormName);
-      const raw = safeStorage.getItem(key);
-      if (!raw) {
-        setPendingFormDraftPrompt(null);
-        return;
+    const allFormEntries = collectOutletFormDraftEntries(outletId, currentActiveDate).filter(
+      entry => entry.namaForm === activeFormName
+    );
+
+    if (allFormEntries.length === 0) {
+      if (isInitialFormOpen) {
+        promptedFormVisitKeyRef.current = visitKey;
       }
-      const parsed: UniversalFormDraftPayload = JSON.parse(raw);
-      const hasDom = Array.isArray(parsed?.domFields) && parsed.domFields.length > 0;
-      const hasGlobal = Boolean(parsed?.globalPatch && isNonEmptyValue(parsed.globalPatch));
-      const hasMonthly = Boolean(parsed?.monthlyPatch && isNonEmptyValue(parsed.monthlyPatch));
-      if (!hasDom && !hasGlobal && !hasMonthly) {
-        setPendingFormDraftPrompt(null);
-        return;
-      }
-      setPendingFormDraftPrompt({
-        outletId,
-        namaForm: activeFormName,
-        formLabel: FORM_DISPLAY_NAMES[activeFormName] || activeFormName,
-        draft: parsed
-      });
-    } catch {
       setPendingFormDraftPrompt(null);
+      return;
     }
-  }, [user.isLoggedIn, user.selectedOutlet, activeFormName, isRefreshing]);
 
-  const saveUniversalFormDraftNow = useCallback((extraGlobalPatch?: Record<string, any>, extraMonthlyPatch?: Record<string, any>) => {
+    const hasMatchingCurrentDate = allFormEntries.some(e => e.date === currentActiveDate);
+    if (!isInitialFormOpen && (!hasMatchingCurrentDate || promptedFormVisitKeyRef.current === dateVisitKey)) {
+      return;
+    }
+
+    promptedFormVisitKeyRef.current = hasMatchingCurrentDate ? dateVisitKey : visitKey;
+
+    let parsedPayload: UniversalFormDraftPayload = {
+      outletId,
+      namaForm: activeFormName,
+      updatedAt: allFormEntries[0]?.updatedAt || Date.now(),
+      domFields: allFormEntries[0]?.domFields || []
+    };
+    try {
+      const raw = safeStorage.getItem(getFormDraftStorageKey(outletId, activeFormName));
+      if (raw) {
+        parsedPayload = JSON.parse(raw);
+      }
+    } catch {}
+
+    setPendingFormDraftPrompt({
+      outletId,
+      namaForm: activeFormName,
+      formLabel: FORM_DISPLAY_NAMES[activeFormName] || activeFormName,
+      activeDate: currentActiveDate,
+      entries: allFormEntries,
+      draft: parsedPayload
+    });
+  }, [user.isLoggedIn, user.selectedOutlet, activeFormName, isRefreshing, filters.startDate]);
+
+  const resolveActiveContainerDate = useCallback((namaForm?: string | null): string => {
+    const container = namaForm === 'LOGISTICS_MODAL' ? logisticsModalContainerRef.current : formContainerRef.current;
+    if (activeDomDateRef.current && DATE_KEY_PATTERN.test(activeDomDateRef.current)) {
+      return activeDomDateRef.current;
+    }
+    if (container) {
+      const dateInput = container.querySelector<HTMLInputElement>('input[type="date"]');
+      if (dateInput?.value && DATE_KEY_PATTERN.test(dateInput.value)) {
+        return dateInput.value;
+      }
+    }
+    return filtersStartDateRef.current || toLocalDateStr(new Date());
+  }, []);
+
+  const saveUniversalFormDraftNow = useCallback((
+    extraGlobalPatch?: Record<string, any>,
+    extraMonthlyPatch?: Record<string, any>,
+    explicitDate?: string
+  ) => {
     const outletId = selectedOutletRef.current;
     const namaForm = activeFormNameRef.current;
     if (!outletId || !namaForm || !isHydrated.current) return;
@@ -1387,7 +1637,13 @@ const App: React.FC = () => {
 
     const container = namaForm === 'LOGISTICS_MODAL' ? logisticsModalContainerRef.current : formContainerRef.current;
     const domFields = captureDomFormFields(container);
+    const hasDomValues = hasMeaningfulDomFields(domFields);
+    const hasG = Boolean(extraGlobalPatch && isNonEmptyValue(extraGlobalPatch));
+    const hasM = Boolean(extraMonthlyPatch && isNonEmptyValue(extraMonthlyPatch));
+    if (!hasDomValues && !hasG && !hasM) return;
+
     const key = getFormDraftStorageKey(outletId, namaForm);
+    const fallbackDate = explicitDate || resolveActiveContainerDate(namaForm);
 
     let prevDraft: Partial<UniversalFormDraftPayload> = {};
     try {
@@ -1397,43 +1653,142 @@ const App: React.FC = () => {
       }
     } catch {}
 
-    const nextGlobalPatch = extraGlobalPatch && Object.keys(extraGlobalPatch).length > 0
+    const prevEntries = getFormDraftEntriesMap(prevDraft as UniversalFormDraftPayload, fallbackDate);
+    const detectedDates = Array.from(new Set([
+      ...extractDateKeysFromPatch(extraGlobalPatch),
+      ...extractDateKeysFromPatch(extraMonthlyPatch)
+    ]));
+    const targetDates = detectedDates.length > 0 ? detectedDates : [fallbackDate];
+    const nowTs = Date.now();
+
+    const nextEntries: Record<string, UniversalFormDateDraft> = { ...prevEntries };
+    targetDates.forEach(dateKey => {
+      const prevDateEntry: UniversalFormDateDraft = nextEntries[dateKey] || {
+        date: dateKey,
+        updatedAt: nowTs,
+        domFields: []
+      };
+      const mergedG = hasG
+        ? mergeDraftIntoCloud(prevDateEntry.globalPatch || {}, extraGlobalPatch, true)
+        : prevDateEntry.globalPatch;
+      const mergedM = hasM
+        ? mergeDraftIntoCloud(prevDateEntry.monthlyPatch || {}, extraMonthlyPatch, true)
+        : prevDateEntry.monthlyPatch;
+
+      nextEntries[dateKey] = {
+        date: dateKey,
+        updatedAt: nowTs,
+        domFields: dateKey === fallbackDate && domFields.length > 0 ? domFields : (prevDateEntry.domFields || []),
+        ...(mergedG && isNonEmptyValue(mergedG) ? { globalPatch: mergedG } : {}),
+        ...(mergedM && isNonEmptyValue(mergedM) ? { monthlyPatch: mergedM } : {})
+      };
+    });
+
+    const nextGlobalPatch = hasG
       ? mergeDraftIntoCloud(prevDraft.globalPatch || {}, extraGlobalPatch, true)
       : prevDraft.globalPatch;
-    const nextMonthlyPatch = extraMonthlyPatch && Object.keys(extraMonthlyPatch).length > 0
+    const nextMonthlyPatch = hasM
       ? mergeDraftIntoCloud(prevDraft.monthlyPatch || {}, extraMonthlyPatch, true)
       : prevDraft.monthlyPatch;
 
     const payload: UniversalFormDraftPayload = {
       outletId,
       namaForm,
-      updatedAt: Date.now(),
+      updatedAt: nowTs,
       domFields: domFields.length > 0 ? domFields : (prevDraft.domFields || []),
       ...(nextGlobalPatch && Object.keys(nextGlobalPatch).length > 0 ? { globalPatch: nextGlobalPatch } : {}),
-      ...(nextMonthlyPatch && Object.keys(nextMonthlyPatch).length > 0 ? { monthlyPatch: nextMonthlyPatch } : {})
+      ...(nextMonthlyPatch && Object.keys(nextMonthlyPatch).length > 0 ? { monthlyPatch: nextMonthlyPatch } : {}),
+      entriesByDate: nextEntries
     };
 
     try {
       safeStorage.setItem(key, JSON.stringify(payload));
+      setDraftRevision(v => v + 1);
     } catch {
       // Ignore storage quota errors
     }
-  }, []);
+  }, [resolveActiveContainerDate]);
 
-  const handleFormInputCapture = useCallback(() => {
+  const handleFormInputCapture = useCallback((e?: React.FormEvent<HTMLDivElement>) => {
     if (!activeFormNameRef.current || !selectedOutletRef.current || !isHydrated.current) return;
     if (isRestoringFormDraftRef.current || pendingFormDraftPromptRef.current) return;
+
+    const targetEl = e?.target as HTMLElement | null;
+    if (targetEl instanceof HTMLInputElement && targetEl.type === 'date') {
+      if (DATE_KEY_PATTERN.test(targetEl.value)) {
+        activeDomDateRef.current = targetEl.value;
+      }
+      setDraftRevision(v => v + 1);
+      return;
+    }
+
     saveUniversalFormDraftNow();
     setHasPendingSubmit(true);
   }, [saveUniversalFormDraftNow]);
 
-  const clearSubmittedFormDraft = useCallback((outletId?: string, namaForm?: string | null) => {
+  const clearSubmittedFormDraft = useCallback((
+    outletId?: string,
+    namaForm?: string | null,
+    targetDate?: string | null
+  ) => {
     if (!outletId) return;
     const formTarget = namaForm || activeFormNameRef.current;
-    if (formTarget) {
-      safeStorage.removeItem(getFormDraftStorageKey(outletId, formTarget));
+    if (!formTarget) return;
+
+    const key = getFormDraftStorageKey(outletId, formTarget);
+    const activeDate = targetDate || resolveActiveContainerDate(formTarget);
+
+    try {
+      const raw = safeStorage.getItem(key);
+      if (raw) {
+        const parsed: UniversalFormDraftPayload = JSON.parse(raw);
+        const dateMap = getFormDraftEntriesMap(parsed, activeDate);
+        if (targetDate) {
+          delete dateMap[targetDate];
+        } else {
+          // Remove the active date and any date whose data was synced via state patch;
+          // preserve other dates that still only have unflushed DOM inputs so they never get lost silently!
+          Object.entries(dateMap).forEach(([dKey, entry]) => {
+            const hasStatePatch = Boolean(
+              (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) ||
+              (entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch))
+            );
+            if (dKey === activeDate || hasStatePatch) {
+              delete dateMap[dKey];
+            }
+          });
+        }
+
+        const remainingKeys = Object.keys(dateMap);
+        if (remainingKeys.length === 0) {
+          safeStorage.removeItem(key);
+        } else {
+          const nextGlobalPatch = remainingKeys.reduce<Record<string, any>>((acc, k) => {
+            return dateMap[k]?.globalPatch ? mergeDraftIntoCloud(acc, dateMap[k].globalPatch, true) : acc;
+          }, {});
+          const nextMonthlyPatch = remainingKeys.reduce<Record<string, any>>((acc, k) => {
+            return dateMap[k]?.monthlyPatch ? mergeDraftIntoCloud(acc, dateMap[k].monthlyPatch, true) : acc;
+          }, {});
+          const latestEntry = dateMap[remainingKeys.sort().slice(-1)[0]];
+          safeStorage.setItem(key, JSON.stringify({
+            outletId,
+            namaForm: formTarget,
+            updatedAt: latestEntry?.updatedAt || Date.now(),
+            domFields: latestEntry?.domFields || [],
+            ...(Object.keys(nextGlobalPatch).length > 0 ? { globalPatch: nextGlobalPatch } : {}),
+            ...(Object.keys(nextMonthlyPatch).length > 0 ? { monthlyPatch: nextMonthlyPatch } : {}),
+            entriesByDate: dateMap
+          }));
+        }
+      }
+      if (formTarget === ModuleType.SALES) {
+        safeStorage.removeItem(`BARN_SALES_FORM_DRAFT_${outletId}_${activeDate}`);
+      }
+    } catch {
+      safeStorage.removeItem(key);
     }
-  }, []);
+    setDraftRevision(v => v + 1);
+  }, [resolveActiveContainerDate]);
 
 
   const mergedAllOutletsData = useMemo(() => {
@@ -1524,35 +1879,99 @@ const App: React.FC = () => {
     }, 3000);
   }, []);
 
-  const handleResumeFormDraft = useCallback(() => {
-    const promptData = pendingFormDraftPromptRef.current;
-    if (!promptData) return;
-    const { namaForm, draft } = promptData;
+  const applyDateToMountedForm = useCallback((targetDate: string, targetForm: string) => {
+    if (!DATE_KEY_PATTERN.test(targetDate)) return;
+    const [yStr, mStr] = targetDate.split('-');
+    const mZero = String(Math.max(0, parseInt(mStr, 10) - 1));
+    filtersStartDateRef.current = targetDate;
+    activeDomDateRef.current = targetDate;
+    setFilters(prev => ({
+      ...prev,
+      startDate: targetDate,
+      endDate: targetDate,
+      month: mZero,
+      year: yStr
+    }));
 
+    const syncDateInputDom = () => {
+      const container = targetForm === 'LOGISTICS_MODAL' ? logisticsModalContainerRef.current : formContainerRef.current;
+      const dateInput = container?.querySelector<HTMLInputElement>('input[type="date"]');
+      if (dateInput && dateInput.value !== targetDate) {
+        const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value')?.set;
+        setter?.call(dateInput, targetDate);
+        dateInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    };
+    setTimeout(syncDateInputDom, 40);
+    setTimeout(syncDateInputDom, 180);
+  }, []);
+
+  const handleResumeDraftEntry = useCallback((entry: OutletFormDraftEntry) => {
+    const { outletId, namaForm, date, domFields, globalPatch, monthlyPatch, formLabel } = entry;
     isRestoringFormDraftRef.current = true;
+    promptedFormVisitKeyRef.current = `${outletId}::${namaForm}::${date}`;
     setPendingFormDraftPrompt(null);
 
-    if (draft.globalPatch && typeof draft.globalPatch === 'object' && Object.keys(draft.globalPatch).length > 0) {
-      Object.keys(draft.globalPatch).forEach(k => userEditedKeysRef.current.add(k));
-      setGlobalDataState(prev => mergeDraftIntoCloud(prev, draft.globalPatch, true));
+    if (namaForm === 'LOGISTICS_MODAL') {
+      setShowLogisticsInputModal(true);
+    } else if (activeModule !== namaForm) {
+      setActiveModule(namaForm as ModuleType);
     }
-    if (draft.monthlyPatch && typeof draft.monthlyPatch === 'object' && Object.keys(draft.monthlyPatch).length > 0) {
-      setOutletMonthlyDataState(prev => mergeDraftIntoCloud(prev, draft.monthlyPatch, true));
+
+    if (globalPatch && typeof globalPatch === 'object' && Object.keys(globalPatch).length > 0) {
+      Object.keys(globalPatch).forEach(k => userEditedKeysRef.current.add(k));
+      setGlobalDataState(prev => mergeDraftIntoCloud(prev, globalPatch, true));
     }
+    if (monthlyPatch && typeof monthlyPatch === 'object' && Object.keys(monthlyPatch).length > 0) {
+      setOutletMonthlyDataState(prev => mergeDraftIntoCloud(prev, monthlyPatch, true));
+    }
+
+    applyDateToMountedForm(date, namaForm);
 
     const applyFields = () => {
       const container = namaForm === 'LOGISTICS_MODAL' ? logisticsModalContainerRef.current : formContainerRef.current;
-      applyDomFormFields(container, draft.domFields);
+      applyDomFormFields(container, domFields);
     };
 
-    setTimeout(applyFields, 80);
-    setTimeout(applyFields, 280);
+    setTimeout(applyFields, 100);
+    setTimeout(applyFields, 320);
     setTimeout(() => {
       isRestoringFormDraftRef.current = false;
       setHasPendingSubmit(true);
-    }, 380);
-    showToast(`Draft ${promptData.formLabel} dilanjutkan.`, 'info');
-  }, [showToast]);
+    }, 420);
+    showToast(`Draft ${formLabel} tanggal ${formatIndoShortDate(date)} dimuat.`, 'info');
+  }, [activeModule, applyDateToMountedForm, showToast]);
+
+  const handleResumeFormDraft = useCallback((specificEntry?: OutletFormDraftEntry) => {
+    const promptData = pendingFormDraftPromptRef.current;
+    if (!promptData) return;
+    const chosenEntry =
+      specificEntry ||
+      promptData.entries.find(e => e.date === promptData.activeDate) ||
+      promptData.entries[0];
+    if (chosenEntry) {
+      handleResumeDraftEntry(chosenEntry);
+    } else {
+      setPendingFormDraftPrompt(null);
+    }
+  }, [handleResumeDraftEntry]);
+
+  const handleDiscardDraftEntry = useCallback((entry: OutletFormDraftEntry) => {
+    const { outletId, namaForm, date, formLabel } = entry;
+    clearSubmittedFormDraft(outletId, namaForm, date);
+
+    const remainingForForm = collectOutletFormDraftEntries(outletId, filtersStartDateRef.current).filter(
+      e => e.namaForm === namaForm
+    );
+    if (pendingFormDraftPromptRef.current && pendingFormDraftPromptRef.current.namaForm === namaForm) {
+      if (remainingForForm.length === 0) {
+        setPendingFormDraftPrompt(null);
+      } else {
+        setPendingFormDraftPrompt(prev => (prev ? { ...prev, entries: remainingForForm } : null));
+      }
+    }
+    showToast(`Draft ${formLabel} tanggal ${formatIndoShortDate(date)} dibuang.`, 'info');
+  }, [clearSubmittedFormDraft, showToast]);
 
   const handleDiscardFormDraft = useCallback(() => {
     const promptData = pendingFormDraftPromptRef.current;
@@ -1605,8 +2024,46 @@ const App: React.FC = () => {
       });
     }
 
+    setDraftRevision(v => v + 1);
     showToast(`Draft ${promptData.formLabel} dibuang.`, 'info');
   }, [showToast]);
+
+  const outletDraftEntries = useMemo(() => {
+    if (!user.isLoggedIn || !user.selectedOutlet || isPublicView) return [];
+    return collectOutletFormDraftEntries(user.selectedOutlet, filters.startDate);
+  }, [user.isLoggedIn, user.selectedOutlet, isPublicView, filters.startDate, draftRevision]);
+
+  const handleSubmitDraftEntry = useCallback(async (entry: OutletFormDraftEntry) => {
+    if (entry.hasStatePatch || entry.source === 'universal') {
+      // Ensure state contains any saved globalPatch/monthlyPatch before dispatching 1x Submit
+      if (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) {
+        Object.keys(entry.globalPatch).forEach(k => userEditedKeysRef.current.add(k));
+        setGlobalDataState(prev => mergeDraftIntoCloud(prev, entry.globalPatch, true));
+      }
+      if (entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch)) {
+        setOutletMonthlyDataState(prev => mergeDraftIntoCloud(prev, entry.monthlyPatch, true));
+      }
+
+      if (entry.hasStatePatch) {
+        setPendingFormDraftPrompt(null);
+        window.dispatchEvent(
+          new CustomEvent('appSubmitSyncFeature', {
+            detail: {
+              featureName: `${entry.formLabel} (${formatIndoShortDate(entry.date)})`,
+              targetDate: entry.date,
+              targetForm: entry.namaForm,
+              timestamp: Date.now()
+            }
+          })
+        );
+        return;
+      }
+    }
+
+    // If the draft only has raw DOM fields (not yet saved to feature state), load that date's form so user can submit cleanly
+    handleResumeDraftEntry(entry);
+    showToast(`Draft tanggal ${formatIndoShortDate(entry.date)} dibuka. Klik tombol Submit di form untuk mengirim ke Firebase.`, 'info');
+  }, [handleResumeDraftEntry, showToast]);
 
   const getTodayStr = (): string => {
     const date = new Date();
@@ -2090,7 +2547,7 @@ const App: React.FC = () => {
       }
     });
 
-    // Merge saved outlet draft as fallback so Submit Ulang always has complete data even after logout/relogin
+    // Merge saved outlet draft and any unsubmitted per-date form patches so Submit / Submit Ulang always has complete data
     let effectiveGlobalData = globalData;
     let effectiveMonthlyData = outletMonthlyData;
     try {
@@ -2106,6 +2563,15 @@ const App: React.FC = () => {
           }
         }
       }
+      const pendingDateDrafts = collectOutletFormDraftEntries(user.selectedOutlet, filtersStartDateRef.current);
+      pendingDateDrafts.forEach(entry => {
+        if (entry.globalPatch && isNonEmptyValue(entry.globalPatch)) {
+          effectiveGlobalData = mergeDraftIntoCloud(effectiveGlobalData, entry.globalPatch, true);
+        }
+        if (entry.monthlyPatch && isNonEmptyValue(entry.monthlyPatch)) {
+          effectiveMonthlyData = mergeDraftIntoCloud(effectiveMonthlyData, entry.monthlyPatch, true);
+        }
+      });
     } catch {}
 
     const curMonthData = effectiveMonthlyData[filters.month] || {};
@@ -2150,34 +2616,45 @@ const App: React.FC = () => {
       });
     }
     
+    const triggerSubmitFailedModal = (featureLabel: string) => {
+      saveUniversalFormDraftNow();
+      const rawReason = getLastFirestoreWriteErrorReason();
+      const quotaHit = isQuotaExceeded() || rawReason === 'quota';
+      if (quotaHit) {
+        setQuotaExceededState(true);
+      }
+      const resolvedReason: 'quota' | 'offline' | 'error' = quotaHit
+        ? 'quota'
+        : rawReason === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false)
+        ? 'offline'
+        : 'error';
+      setSubmitFailedPopup({
+        featureName: featureLabel,
+        reason: resolvedReason
+      });
+    };
+
     const runForceSubmit = async (): Promise<boolean> => {
       if (submitInFlightPromiseRef.current) {
         return submitInFlightPromiseRef.current;
       }
       const p = (async () => {
-        let gSuccess = false;
         let oSuccess = false;
         try {
-          await flushPendingOutletSaves(user.selectedOutlet!);
-          const [gRes, oRes] = await Promise.all([
-            saveGlobalData(user.email, globalToSync, oldGlobalData),
-            saveOutletData(
-              user.email,
-              user.selectedOutlet!,
-              effectiveMonthlyData,
-              oldOutletData,
-              Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
-              true,
-              {
-                explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
-                changedFeatureKeys: editedKeys,
-                skipNotification: !submitFeature && editedKeys.length === 0,
-                forceResubmit: true
-              }
-            )
-          ]);
-          gSuccess = gRes;
-          oSuccess = oRes;
+          oSuccess = await saveOutletData(
+            user.email,
+            user.selectedOutlet!,
+            effectiveMonthlyData,
+            oldOutletData,
+            Object.keys(extraOutletGlobals).length > 0 ? extraOutletGlobals : undefined,
+            true,
+            {
+              explicitNotifMessage: submitFeature ? `Menyimpan data ${submitFeature}` : undefined,
+              changedFeatureKeys: editedKeys,
+              skipNotification: !submitFeature && editedKeys.length === 0,
+              forceResubmit: true
+            }
+          );
         } catch (err) {
           console.error('[SubmitSync] Sync error:', err);
         }
@@ -2253,40 +2730,72 @@ const App: React.FC = () => {
 
     const ok = await runForceSubmit();
     if (ok) {
+      setSubmitFailedPopup(null);
       clearSubmittedFormDraft(user.selectedOutlet!, activeFormNameRef.current);
       showToast("Data berhasil disubmit & langsung update ke seluruh laporan!", "success");
     } else {
-      showToast("Gagal Submit Draft Tersimpan", "error");
+      triggerSubmitFailedModal(submitFeature || FORM_DISPLAY_NAMES[activeFormNameRef.current || ''] || 'Data Outlet');
     }
     return ok;
-  }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes, clearSubmittedFormDraft]);
+  }, [globalData, outletMonthlyData, filters.month, user.email, user.isLoggedIn, user.selectedOutlet, showToast, persistSyncedHashes, clearSubmittedFormDraft, saveUniversalFormDraftNow]);
 
-  // Manual Submit & onSnapshot Sync trigger from any outlet feature
+  // Manual Submit & onSnapshot Sync trigger from any outlet feature (ONLY writes 1x on Submit)
   useEffect(() => {
     const handleSubmitSyncFeature = async (e: any) => {
       const featureName = e?.detail?.featureName || 'Fitur';
-      isPrioritySync.current = true;
+      const targetDate = e?.detail?.targetDate || null;
+      const targetForm = e?.detail?.targetForm || activeFormNameRef.current;
+      const clearAllStateDrafts = Boolean(e?.detail?.clearAllStateDrafts);
       pendingSubmitFeatureRef.current = featureName;
+      // Allow pending React setState updates from child onUpdate(...) to flush into flushPendingSyncRef
+      await new Promise(resolve => setTimeout(resolve, 60));
+
       let ok = false;
       if (submitInFlightPromiseRef.current) {
         ok = await submitInFlightPromiseRef.current;
-      } else if (flushPendingSyncRef.current) {
+      } else if (!clearAllStateDrafts && flushPendingSyncRef.current) {
         ok = await flushPendingSyncRef.current();
       } else {
         ok = await forceSync();
       }
+
       if (ok) {
-        clearSubmittedFormDraft(selectedOutletRef.current, activeFormNameRef.current);
+        setSubmitFailedPopup(null);
+        if (clearAllStateDrafts && selectedOutletRef.current) {
+          const allEntries = collectOutletFormDraftEntries(selectedOutletRef.current, filtersStartDateRef.current);
+          allEntries.forEach(entry => {
+            if (entry.hasStatePatch) {
+              clearSubmittedFormDraft(selectedOutletRef.current, entry.namaForm, entry.date);
+            }
+          });
+        } else {
+          clearSubmittedFormDraft(selectedOutletRef.current, targetForm, targetDate);
+        }
         setHasPendingSubmit(false);
-        showToast(`Data ${featureName} berhasil disubmit & langsung update ke seluruh laporan & semua user!`, 'success');
+        showToast(`Data ${featureName} berhasil disubmit & langsung update ke seluruh laporan!`, 'success');
       } else {
         setHasPendingSubmit(true);
-        showToast(`Gagal Submit Draft Tersimpan (${featureName}). Cek koneksi lalu klik Submit ulang.`, 'error');
+        saveUniversalFormDraftNow();
+        const rawReason = getLastFirestoreWriteErrorReason();
+        const quotaHit = isQuotaExceeded() || rawReason === 'quota';
+        if (quotaHit) {
+          setQuotaExceededState(true);
+        }
+        const resolvedReason: 'quota' | 'offline' | 'error' = quotaHit
+          ? 'quota'
+          : rawReason === 'offline' || (typeof navigator !== 'undefined' && navigator.onLine === false)
+          ? 'offline'
+          : 'error';
+        setSubmitFailedPopup({
+          featureName,
+          reason: resolvedReason
+        });
+        showToast(`Gagal Submit (${featureName}). Draft Tersimpan di perangkat.`, 'error');
       }
     };
     window.addEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
     return () => window.removeEventListener('appSubmitSyncFeature', handleSubmitSyncFeature);
-  }, [forceSync, showToast, clearSubmittedFormDraft]);
+  }, [forceSync, showToast, clearSubmittedFormDraft, saveUniversalFormDraftNow]);
 
   // Local draft cache & explicit Submit-only Firestore synchronization
   useEffect(() => {
@@ -2517,24 +3026,19 @@ const App: React.FC = () => {
         clearTimeout(syncTimeout.current);
         syncTimeout.current = null;
       }
-      const synced = await performSync(true);
-      const flushed = await flushPendingOutletSaves(targetOutletId);
-      return synced && flushed;
+      return await performSync(true);
     };
 
-    const runPriorityNow = isPrioritySync.current;
     flushPendingSyncRef.current = flushRunner;
 
-    // Strict Manual Submit Rule: ONLY write to Firestore when an explicit Submit button triggered priority sync
-    if (runPriorityNow) {
-      isPrioritySync.current = false;
-      performSync(true);
-    }
+    // Strict Manual Submit Rule: ZERO auto-sync to Firestore here.
+    // Sync runs ONLY 1x when user explicitly clicks Submit (handled via handleSubmitSyncFeature / forceSync).
+    isPrioritySync.current = false;
 
     return () => {
       if (syncTimeout.current) clearTimeout(syncTimeout.current);
     };
-  }, [globalData, outletMonthlyData, user.email, user.isLoggedIn, user.selectedOutlet, syncTrigger, persistSyncedHashes, quotaExceededState]);
+  }, [globalData, outletMonthlyData, user.email, user.isLoggedIn, user.selectedOutlet, persistSyncedHashes, quotaExceededState]);
 
   // Immediately release outlet/email locks when closing the app or tab (do NOT auto-submit unsubmitted drafts)
   useEffect(() => {
@@ -2809,12 +3313,6 @@ const App: React.FC = () => {
         Object.keys(monthlyUpdates).length > 0 ? { [filters.month]: monthlyUpdates } : undefined
       );
     }
-
-    if (priority) {
-      isPrioritySync.current = true;
-      if (syncTimeout.current) clearTimeout(syncTimeout.current);
-      setSyncTrigger(prev => prev + 1);
-    }
   }, [filters.month, saveUniversalFormDraftNow]);
 
   const updateFullState = useCallback((updater: any, arg2?: any, arg3?: boolean) => {
@@ -2921,12 +3419,6 @@ const App: React.FC = () => {
         Object.keys(changedGlobalPatch).length > 0 ? changedGlobalPatch : undefined,
         Object.keys(changedRestPatch).length > 0 ? { [filters.month]: changedRestPatch } : undefined
       );
-    }
-
-    if (priority) {
-      isPrioritySync.current = true;
-      if (syncTimeout.current) clearTimeout(syncTimeout.current);
-      setSyncTrigger(prev => prev + 1);
     }
   }, [filters.month, saveUniversalFormDraftNow]);
 
@@ -3121,50 +3613,12 @@ const App: React.FC = () => {
 
   useEffect(() => {
     if (!isAuthReady) return;
-    // Only fetch all outlets in Regional/ALL mode or Public view; single-outlet login already uses getDoc once via fetchUserData
+    // Direct onSnapshot on dashboards collection handles Regional/REKAPAN/Public/ALL report modes without extra getDocs reads
     const needsAllOutlets = isPublicView || (user.isLoggedIn && (!user.selectedOutlet || user.selectedOutlet === 'ALL'));
     if (!needsAllOutlets) {
       setIsAllOutletsLoading(false);
-      return;
     }
-
-    let isCancelled = false;
-    setIsAllOutletsLoading(true);
-    fetchAllOutletsData().then(initialData => {
-      if (isCancelled) return;
-      if (initialData && Object.keys(initialData).length > 0) {
-        setAllOutletsData(prev => ({ ...prev, ...initialData }));
-        setSyncStatus('online');
-        const snap = getSyncManifestSnapshot();
-        if (snap.lastSyncAt) {
-          setLastSyncInfo(prev => ({
-            at: snap.lastSyncAt,
-            by: snap.lastUpdatedBy || prev.by || null,
-            outlet: snap.lastUpdatedOutlet || prev.outlet || null
-          }));
-        }
-      }
-    }).catch(console.error).finally(() => {
-      if (!isCancelled) setIsAllOutletsLoading(false);
-    });
-    return () => {
-      isCancelled = true;
-    };
   }, [isAuthReady, user.isLoggedIn, user.selectedOutlet, isPublicView]);
-
-  // Automatically fetch fresh data from all outlets when Regional page is opened (only in unlocked Regional mode)
-  useEffect(() => {
-    if (activeModule === ModuleType.REGIONAL_REPORT && !(user.isLoggedIn && user.selectedOutlet && user.selectedOutlet !== 'ALL')) {
-      setIsAllOutletsLoading(true);
-      fetchAllOutletsData().then(fresh => {
-        if (fresh && Object.keys(fresh).length > 0) {
-          setAllOutletsData(prev => ({ ...prev, ...fresh }));
-        }
-      }).catch(console.error).finally(() => {
-        setIsAllOutletsLoading(false);
-      });
-    }
-  }, [activeModule, user.isLoggedIn, user.selectedOutlet]);
 
   const handleRefreshRegional = useCallback(async () => {
     setIsAllOutletsLoading(true);
@@ -3561,6 +4015,96 @@ const App: React.FC = () => {
           </div>
         )}
         <div className="max-w-7xl mx-auto pb-10">
+          {/* Persistent Per-Date Draft Bar — visible even when switched to an empty date without inputs */}
+          {user.isLoggedIn && !isPublicView && outletDraftEntries.length > 0 && activeModule !== ModuleType.REKAPAN && activeModule !== ModuleType.REGIONAL_REPORT && (
+            <div className="mb-5 bg-amber-500/10 border border-amber-500/30 rounded-2xl p-4 shadow-lg backdrop-blur-sm">
+              <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
+                <div className="flex items-center gap-2.5">
+                  <div className="w-8 h-8 rounded-xl bg-amber-500/20 border border-amber-500/30 flex items-center justify-center text-amber-400">
+                    <i className="fas fa-clock-rotate-left text-xs"></i>
+                  </div>
+                  <div>
+                    <p className="text-xs font-black text-amber-300 uppercase tracking-wider">
+                      Draft Belum Tersimpan ke Firebase ({outletDraftEntries.length} Tanggal)
+                    </p>
+                    <p className="text-[10px] font-bold text-slate-300">
+                      Draft tetap tersimpan per tanggal walaupun tanggal diganti ke tanggal kosong. Pilih tanggal untuk lanjutkan atau submit langsung.
+                    </p>
+                  </div>
+                </div>
+                {outletDraftEntries.some(e => e.hasStatePatch) && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      window.dispatchEvent(
+                        new CustomEvent('appSubmitSyncFeature', {
+                          detail: {
+                            featureName: 'Semua Draft Outlet',
+                            clearAllStateDrafts: true,
+                            timestamp: Date.now()
+                          }
+                        })
+                      );
+                    }}
+                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl text-[10px] font-black uppercase tracking-wider transition-all shadow cursor-pointer"
+                  >
+                    <i className="fas fa-cloud-arrow-up mr-1.5"></i>
+                    Submit Semua Draft
+                  </button>
+                )}
+              </div>
+              <div className="flex flex-wrap gap-2">
+                {outletDraftEntries.map(entry => {
+                  const isCurrentContext =
+                    entry.namaForm === (activeFormName || activeModule) &&
+                    entry.date === (activeDomDateRef.current || filters.startDate);
+                  return (
+                    <div
+                      key={`${entry.namaForm}::${entry.date}`}
+                      className={`flex flex-wrap items-center gap-2 px-3 py-2 rounded-xl border text-xs ${
+                        isCurrentContext
+                          ? 'bg-amber-500/20 border-amber-400/50 text-white'
+                          : 'bg-slate-900/80 border-white/10 text-slate-200'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-1.5 font-black text-amber-300">
+                        <i className="fas fa-calendar-day text-[10px]"></i>
+                        {formatIndoShortDate(entry.date)}
+                      </span>
+                      <span className="text-[10px] font-bold text-slate-300 uppercase">
+                        • {entry.formLabel}
+                      </span>
+                      <div className="flex items-center gap-1.5 ml-1">
+                        <button
+                          type="button"
+                          onClick={() => handleResumeDraftEntry(entry)}
+                          className="px-2.5 py-1 bg-slate-800 hover:bg-amber-600 text-amber-300 hover:text-white rounded-lg text-[10px] font-black uppercase tracking-wider border border-amber-500/30 transition-all cursor-pointer"
+                        >
+                          Buka
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleSubmitDraftEntry(entry)}
+                          className="px-2.5 py-1 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-[10px] font-black uppercase tracking-wider transition-all cursor-pointer"
+                        >
+                          Submit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDiscardDraftEntry(entry)}
+                          title="Buang draft tanggal ini"
+                          className="px-2 py-1 bg-slate-800 hover:bg-red-600 text-slate-400 hover:text-white rounded-lg text-[10px] font-black transition-all cursor-pointer"
+                        >
+                          <i className="fas fa-trash-can"></i>
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
           <div
             ref={formContainerRef}
             onInputCapture={handleFormInputCapture}
@@ -3589,6 +4133,65 @@ const App: React.FC = () => {
         </div>
       )}
 
+      {/* Submit Failed (Token / Quota / Offline) — Draft Tersimpan, Coba Lagi Modal */}
+      <AnimatePresence>
+        {submitFailedPopup && (
+          <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/90 backdrop-blur-md">
+            <motion.div
+              initial={{ scale: 0.92, opacity: 0, y: 16 }}
+              animate={{ scale: 1, opacity: 1, y: 0 }}
+              exit={{ scale: 0.92, opacity: 0, y: 16 }}
+              className="bg-slate-900 border border-red-500/40 p-7 rounded-3xl shadow-2xl max-w-md w-full text-center space-y-6 relative overflow-hidden"
+            >
+              <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-red-500 via-amber-500 to-red-500"></div>
+              <div className="w-16 h-16 bg-red-500/15 rounded-2xl flex items-center justify-center mx-auto border border-red-500/30">
+                <i className="fas fa-shield-halved text-2xl text-red-400"></i>
+              </div>
+              <div className="space-y-2">
+                <h3 className="text-xl font-black text-white uppercase tracking-tight">
+                  Draft Tersimpan
+                </h3>
+                <p className="text-slate-300 text-xs font-bold leading-relaxed">
+                  {submitFailedPopup.reason === 'quota'
+                    ? `Gagal Submit (${submitFailedPopup.featureName}) karena batas Token / Quota Firebase harian tercapai.`
+                    : submitFailedPopup.reason === 'offline'
+                    ? `Gagal Submit (${submitFailedPopup.featureName}) karena koneksi internet / server terputus.`
+                    : `Gagal Submit (${submitFailedPopup.featureName}) ke server Firebase.`}
+                  {' '}Draft Anda tetap aman tersimpan di perangkat ini dan tidak dihapus.
+                </p>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={() => setSubmitFailedPopup(null)}
+                  className="py-3.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-black text-xs uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const featureTarget = submitFailedPopup.featureName;
+                    resetQuotaExceeded();
+                    clearLastFirestoreWriteErrorReason();
+                    setQuotaExceededState(false);
+                    setSubmitFailedPopup(null);
+                    window.dispatchEvent(
+                      new CustomEvent('appSubmitSyncFeature', {
+                        detail: { featureName: featureTarget, timestamp: Date.now() }
+                      })
+                    );
+                  }}
+                  className="py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-900/40 cursor-pointer"
+                >
+                  Coba Lagi
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
+
       {/* Universal Form Draft Resume / Discard Modal */}
       <AnimatePresence>
         {pendingFormDraftPrompt && (
@@ -3597,7 +4200,7 @@ const App: React.FC = () => {
               initial={{ scale: 0.92, opacity: 0, y: 16 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
               exit={{ scale: 0.92, opacity: 0, y: 16 }}
-              className="bg-slate-900 border border-amber-500/30 p-7 rounded-3xl shadow-2xl max-w-md w-full text-center space-y-6 relative overflow-hidden"
+              className="bg-slate-900 border border-amber-500/30 p-7 rounded-3xl shadow-2xl max-w-lg w-full text-center space-y-5 relative overflow-hidden"
             >
               <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-amber-500 via-emerald-500 to-amber-500"></div>
               <div className="w-16 h-16 bg-amber-500/15 rounded-2xl flex items-center justify-center mx-auto border border-amber-500/30">
@@ -3608,28 +4211,74 @@ const App: React.FC = () => {
                   Draft Tersimpan Ditemukan
                 </h3>
                 <p className="text-slate-300 text-xs font-bold leading-relaxed">
-                  Terdapat draft belum tersubmit untuk form{' '}
+                  Terdapat <span className="text-amber-400">{pendingFormDraftPrompt.entries.length} tanggal draft</span> belum tersubmit untuk form{' '}
                   <span className="text-amber-400">{pendingFormDraftPrompt.formLabel}</span>{' '}
                   di outlet <span className="text-emerald-400">{pendingFormDraftPrompt.outletId}</span>.
                 </p>
-                {pendingFormDraftPrompt.draft?.updatedAt && (
-                  <p className="text-[10px] font-bold text-slate-400 uppercase tracking-wider">
-                    Disimpan: {new Date(pendingFormDraftPrompt.draft.updatedAt).toLocaleString('id-ID')}
-                  </p>
-                )}
               </div>
-              <div className="grid grid-cols-2 gap-3">
+
+              {/* Daftar Tanggal Setiap Draft */}
+              <div className="max-h-52 overflow-y-auto space-y-2 text-left pr-1 custom-scrollbar">
+                {pendingFormDraftPrompt.entries.map(entry => (
+                  <div
+                    key={`${entry.namaForm}::${entry.date}`}
+                    className="flex items-center justify-between gap-2 p-3 rounded-2xl bg-slate-800/80 border border-white/10"
+                  >
+                    <div>
+                      <div className="flex items-center gap-2">
+                        <span className="text-xs font-black text-amber-300">
+                          <i className="fas fa-calendar-day mr-1.5"></i>
+                          {formatIndoShortDate(entry.date)}
+                        </span>
+                        {entry.date === pendingFormDraftPrompt.activeDate && (
+                          <span className="text-[9px] font-black uppercase px-2 py-0.5 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30">
+                            Tanggal Aktif
+                          </span>
+                        )}
+                      </div>
+                      <p className="text-[10px] font-bold text-slate-400 mt-0.5">
+                        Disimpan: {new Date(entry.updatedAt).toLocaleString('id-ID')}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => handleResumeFormDraft(entry)}
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-500 text-white rounded-lg font-black text-[10px] uppercase tracking-wider transition-all cursor-pointer"
+                      >
+                        Lanjutkan
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleSubmitDraftEntry(entry)}
+                        className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg font-black text-[10px] uppercase tracking-wider transition-all cursor-pointer"
+                      >
+                        Submit
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="grid grid-cols-3 gap-2.5 pt-1">
                 <button
                   type="button"
                   onClick={handleDiscardFormDraft}
-                  className="py-3.5 bg-slate-800 hover:bg-red-600/90 text-slate-200 hover:text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
+                  className="py-3 bg-slate-800 hover:bg-red-600/90 text-slate-200 hover:text-white rounded-xl font-black text-[11px] uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
                 >
-                  Buang
+                  Buang Semua
                 </button>
                 <button
                   type="button"
-                  onClick={handleResumeFormDraft}
-                  className="py-3.5 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-xs uppercase tracking-wider transition-all shadow-lg shadow-emerald-900/40 cursor-pointer"
+                  onClick={() => setPendingFormDraftPrompt(null)}
+                  className="py-3 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-xl font-black text-[11px] uppercase tracking-wider transition-all border border-white/10 cursor-pointer"
+                >
+                  Tutup
+                </button>
+                <button
+                  type="button"
+                  onClick={() => handleResumeFormDraft()}
+                  className="py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-xl font-black text-[11px] uppercase tracking-wider transition-all shadow-lg shadow-emerald-900/40 cursor-pointer"
                 >
                   Lanjutkan
                 </button>

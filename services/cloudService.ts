@@ -255,6 +255,15 @@ try {
 let quotaExceeded = false;
 let lastQuotaErrorTime = 0;
 const QUOTA_RETRY_INTERVAL = 15 * 1000; // 15 seconds fast retry instead of 1 hour lockout
+let lastWriteFailureReason: 'quota' | 'offline' | 'error' | null = null;
+
+export function getLastFirestoreWriteErrorReason(): 'quota' | 'offline' | 'error' | null {
+  return lastWriteFailureReason;
+}
+
+export function clearLastFirestoreWriteErrorReason(): void {
+  lastWriteFailureReason = null;
+}
 
 export function isOfflineError(error: unknown): boolean {
   const errorMessage = error instanceof Error ? error.message : String(error);
@@ -1033,8 +1042,13 @@ async function executeFirestoreWrite(
   hasOldDataSnapshot: boolean = false,
   options?: SaveOutletOptions
 ): Promise<boolean> {
-  if (!checkQuota()) return false;
+  lastWriteFailureReason = null;
+  if (!checkQuota()) {
+    lastWriteFailureReason = 'quota';
+    return false;
+  }
   if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    lastWriteFailureReason = 'offline';
     console.warn(`[CloudSync] Offline - Firestore write aborted for ${outletId} so local draft remains saved.`);
     return false;
   }
@@ -1277,19 +1291,24 @@ async function executeFirestoreWrite(
       // Do not fail data save if notification write/prune fails
     }
 
-    await bumpSyncManifest({
-      outletId,
-      email: safeEmail,
-      notifUpdated: wroteNotif
-    });
-    console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore.`);
+    lastWriteFailureReason = null;
+    console.log(`[CloudSync] Outlet data (${outletId}) successfully synced to Firestore (1x write to dashboards/${outletId}).`);
     return true;
   } catch (error) {
     console.error(`[CloudSync] Failed writing outlet (${outletId}):`, error);
+    const errorCode = String((error as any)?.code || '').toLowerCase();
     const errorMessage = error instanceof Error ? error.message : String(error);
-    if (errorMessage.includes('resource-exhausted') || errorMessage.includes('Quota exceeded')) {
+    if (
+      errorCode === 'resource-exhausted' ||
+      /resource-exhausted|quota\s*exceeded|quota|token|daily\s*write|limit\s*exceeded/i.test(errorMessage)
+    ) {
       quotaExceeded = true;
       lastQuotaErrorTime = Date.now();
+      lastWriteFailureReason = 'quota';
+    } else if (isOfflineError(error) || /timeout|network|unavailable/i.test(errorMessage)) {
+      lastWriteFailureReason = 'offline';
+    } else {
+      lastWriteFailureReason = 'error';
     }
     return false;
   }
@@ -2292,6 +2311,85 @@ export function subscribeOutletDocument(
     },
     (error) => {
       handleFirestoreError(error, OperationType.LISTEN, `${COLLECTION_NAME}/${outletId}`);
+    }
+  );
+  activeListeners.push(unsubscribe);
+  return () => {
+    unsubscribe();
+    activeListeners = activeListeners.filter(u => u !== unsubscribe);
+  };
+}
+
+export function subscribeDashboardsCollection(
+  onBatch: (
+    changedOutlets: Record<string, any>,
+    meta: {
+      lastUpdatedBy: string | null;
+      updatedAtIso: string | null;
+      lastUpdatedOutlet: string | null;
+      isInitial: boolean;
+    }
+  ) => void
+): () => void {
+  if (!checkQuota()) return () => {};
+  const dashboardsRef = collection(db, COLLECTION_NAME);
+  let isFirstSnap = true;
+  const unsubscribe = onSnapshot(
+    dashboardsRef,
+    { includeMetadataChanges: false },
+    (snap) => {
+      const changedOutlets: Record<string, any> = {};
+      let latestTs = 0;
+      let latestIso: string | null = null;
+      let latestBy: string | null = null;
+      let latestOutlet: string | null = null;
+
+      snap.docChanges().forEach((change) => {
+        if (change.type === 'removed') return;
+        if (change.doc.metadata.hasPendingWrites) return;
+        const outletId = change.doc.id;
+        const raw = change.doc.data();
+        if (!raw) return;
+
+        const timestampMs = toTimestampMs(raw.updatedAt);
+        const updatedAtIso = toIsoStringSafe(raw.updatedAt);
+        if (timestampMs > 0) {
+          localManifestBaseline.outletVersions[outletId] = Math.max(
+            localManifestBaseline.outletVersions[outletId] || 0,
+            timestampMs
+          );
+        }
+        if (timestampMs >= latestTs) {
+          latestTs = timestampMs;
+          latestIso = updatedAtIso || latestIso;
+          latestBy = raw.lastUpdatedBy || latestBy;
+          latestOutlet = outletId;
+        }
+
+        const unpacked = unpackOutletDocument(raw);
+        changedOutlets[outletId] = {
+          ...unpacked,
+          isDeleted: Boolean(raw.isDeleted),
+          _googleReview: raw.googleReview || null,
+          _lastUpdated: updatedAtIso || null,
+          _updatedAtMs: timestampMs,
+          lastUpdatedBy: raw.lastUpdatedBy || null
+        };
+      });
+
+      const wasInitial = isFirstSnap;
+      isFirstSnap = false;
+      if (Object.keys(changedOutlets).length > 0 || wasInitial) {
+        onBatch(changedOutlets, {
+          lastUpdatedBy: latestBy,
+          updatedAtIso: latestIso,
+          lastUpdatedOutlet: latestOutlet,
+          isInitial: wasInitial
+        });
+      }
+    },
+    (error) => {
+      handleFirestoreError(error, OperationType.LISTEN, COLLECTION_NAME);
     }
   );
   activeListeners.push(unsubscribe);
