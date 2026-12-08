@@ -1000,6 +1000,18 @@ const App: React.FC = () => {
   // Listen to Firebase Auth state & auto-ensure authenticated connection across all devices (PC, iOS, Android)
   useEffect(() => {
     let isMounted = true;
+    let authTimeout: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      if (isMounted) {
+        setIsAuthReady(true);
+      }
+    }, 3000);
+
+    const clearAuthTimeout = () => {
+      if (authTimeout) {
+        clearTimeout(authTimeout);
+        authTimeout = null;
+      }
+    };
 
     const ensureAuth = async () => {
       try {
@@ -1014,6 +1026,7 @@ const App: React.FC = () => {
 
     const unsubscribe = onAuthStateChanged(auth, (firebaseUser) => {
       if (!isMounted || isLoggingOutRef.current) return;
+      clearAuthTimeout();
 
       const lastActivityRaw = safeStorage.getItem('BARN_LAST_ACTIVITY_AT');
       const lastActivityTs = lastActivityRaw ? parseInt(lastActivityRaw, 10) : 0;
@@ -1056,6 +1069,7 @@ const App: React.FC = () => {
 
     return () => {
       isMounted = false;
+      clearAuthTimeout();
       unsubscribe();
     };
   }, []);

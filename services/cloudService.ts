@@ -60,8 +60,10 @@ export function isBackendSyncAvailable(): boolean {
 
 export async function fetchServerJson<T = any>(url: string, init?: RequestInit): Promise<T | null> {
   if (!isBackendSyncAvailable()) return null;
+  const controller = typeof AbortController !== 'undefined' && !init?.signal ? new AbortController() : null;
+  const timeoutId = controller ? setTimeout(() => controller.abort(), 3500) : null;
   try {
-    const res = await fetch(url, init);
+    const res = await fetch(url, controller ? { ...init, signal: controller.signal } : init);
     if (res.status === 404 || res.status === 405) {
       backendSyncDetected = false;
       return null;
@@ -79,6 +81,8 @@ export async function fetchServerJson<T = any>(url: string, init?: RequestInit):
     return (await res.json()) as T;
   } catch {
     return null;
+  } finally {
+    if (timeoutId) clearTimeout(timeoutId);
   }
 }
 
